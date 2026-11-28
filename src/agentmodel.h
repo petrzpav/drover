@@ -7,7 +7,13 @@
 
 // One coding agent herdr recognized in one of its panes.
 struct Agent {
+    // Unique across machines: herdr's pane id, prefixed with the machine's
+    // label (pixel/w2:p1) for an agent on another machine.
     QString paneId;
+    // herdr's own pane id, as that machine's herdr knows it.
+    QString pane;
+    // The saved herdr machine (herdr machine list) it runs on; empty here.
+    QString machine;
     QString title;      // the agent's terminal title, or its name when it has one
     QString kind;       // claude, codex, ...
     QString status;     // working, blocked, done, idle, unknown
@@ -31,11 +37,11 @@ class AgentModel : public QAbstractListModel {
     Q_OBJECT
     Q_PROPERTY(int count READ count NOTIFY countChanged)
     // The same agents as plain rows, for lists drawn from JavaScript (the
-    // workspace picker): [{paneId, title, kind, status, workspace, cwd}].
+    // workspace picker): [{paneId, title, kind, status, workspace, cwd, machine}].
     Q_PROPERTY(QVariantList rows READ rows NOTIFY rowsChanged)
 
 public:
-    enum Role { PaneIdRole = Qt::UserRole + 1, TitleRole, KindRole, StatusRole, WorkspaceRole, CwdRole };
+    enum Role { PaneIdRole = Qt::UserRole + 1, TitleRole, KindRole, StatusRole, WorkspaceRole, CwdRole, MachineRole };
 
     using QAbstractListModel::QAbstractListModel;
 

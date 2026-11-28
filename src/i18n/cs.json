@@ -4,6 +4,7 @@
   "%1 is asking you something, so answer it first.": "%1 se tě na něco ptá, nejdřív odpověz.",
   "%1 is busy again, so the answer wasn't sent.": "%1 už zase pracuje, takže odpověď neodešla.",
   "%1 is not installed.": "%1 není nainstalovaný.",
+  "%1 is not one of herdr's machines.": "%1 není mezi stroji herdru.",
   "%n agents": {
     "one": "%n agent",
     "few": "%n agenti",

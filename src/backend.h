@@ -24,8 +24,9 @@ public slots:
     void response(uint code, const QVariantMap &results) { emit answered(code, results); }
 };
 
-// Watches the agents of the local herdr session through the herdr CLI, starts
-// new ones, and brings the herdr window to one. Talking to an agent happens in
+// Watches the agents of the local herdr session through the herdr CLI, and
+// those of herdr's saved machines (a phone, say) over SSH, starts new ones
+// here, and brings the herdr window to one. Talking to an agent happens in
 // the panel's terminal, attached to the agent's pane (`herdr terminal attach`).
 class Backend : public QObject {
     Q_OBJECT
@@ -45,6 +46,14 @@ class Backend : public QObject {
     // for its transcript.
     Q_PROPERTY(QString selectedKind READ selectedKind NOTIFY selectedInfoChanged)
     Q_PROPERTY(QString selectedSession READ selectedSession NOTIFY selectedInfoChanged)
+    // The saved herdr machine the selected agent runs on; empty when here.
+    // What only works here (the editor, the overview, herdr's window) hides.
+    Q_PROPERTY(QString selectedMachine READ selectedMachine NOTIFY selectedInfoChanged)
+    // For an agent on another machine: the folder its Claude transcript is
+    // copied to (as ~/.claude/projects there), for the overview; empty here.
+    Q_PROPERTY(QString transcripts READ transcripts NOTIFY selectedInfoChanged)
+    // Whether that transcript is copied as it grows (while the overview shows).
+    Q_PROPERTY(bool mirroring READ mirroring WRITE setMirroring NOTIFY mirroringChanged)
     // herdr's full path, for the terminal to run; empty when it isn't installed.
     Q_PROPERTY(QString herdrPath READ herdr NOTIFY errorChanged)
     // The selected agent's pane closed; nothing is selected until the user
@@ -91,6 +100,12 @@ public:
     QString selectedTerminal() const;
     QString selectedKind() const;
     QString selectedSession() const;
+    QString selectedMachine() const;
+    QString transcripts() const;
+    bool mirroring() const { return m_mirroring; }
+    void setMirroring(bool on);
+    // Where other machines' transcripts are copied; tests use their own.
+    void setMirrorDirectory(const QString &directory) { m_mirrorRoot = directory; }
     bool selectionLost() const { return m_selectionLost; }
     QString notice() const { return m_notice; }
     bool noticeIsError() const { return m_noticeIsError; }
@@ -122,6 +137,32 @@ public:
     void setHome(const QString &home) { m_home = home; }
     // A name herdr accepts for an agent in this workspace.
     static QString agentName(const QString &label, const QString &suffix);
+
+    // A saved herdr machine (herdr machine list), reached over SSH.
+    struct Machine {
+        QString label, user, host;
+        int port = 22;
+        bool operator==(const Machine &) const = default;
+    };
+    // The enabled machines in `herdr machine list --json`.
+    static QList<Machine> parseMachines(const QByteArray &json);
+    // ssh, for the agents on herdr's machines; tests pass a fake one. Without
+    // it (a fake herdr and no fake ssh) only this machine is watched.
+    void setSsh(const QString &program) { m_ssh = program; }
+    void setMachines(const QList<Machine> &machines);
+    // A word any POSIX shell reads back as exactly this text.
+    static QString shellQuote(const QString &text);
+    // A remote shell command running herdr with these arguments: the one in
+    // ~/.local/bin, else the one on the PATH.
+    static QString remoteHerdr(const QStringList &arguments);
+    // A machine's agents from one listing (workspaces, agents and its home
+    // folder, separated by @@drover@@ lines), with their panes named
+    // label/pane.
+    static QList<Agent> parseRemoteListing(const QByteArray &out, const QString &machine, QString *error = nullptr);
+    // What attaches the panel's terminal to a terminal on a machine (empty:
+    // this one).
+    Q_INVOKABLE QString attachProgram(const QString &machine) const;
+    Q_INVOKABLE QStringList attachArguments(const QString &machine, const QString &terminalId) const;
 
     // How long a herdr or hyprctl call may take; tests shorten it.
     void setTimeout(int milliseconds) { m_timeout = milliseconds; }
@@ -213,6 +254,10 @@ public:
 
 signals:
     void countsChanged();
+    void mirroringChanged();
+    // A remote transcript was copied afresh: whatever read the copy before
+    // reads it again.
+    void transcriptCopied();
     void indicatorChanged();
     void editorChanged();
     void shellChanged();
@@ -237,6 +282,16 @@ signals:
 private:
     using Done = std::function<void(int code, const QByteArray &out, const QByteArray &err)>;
     void run(const QString &program, const QStringList &arguments, Done done, int timeout = -1);
+    // herdr on the agent's machine: here, or over SSH.
+    void runHerdr(const QString &machine, const QStringList &arguments, Done done, int timeout = -1);
+    QStringList sshArguments(const Machine &machine) const;
+    const Machine *machine(const QString &label) const;
+    void listMachines();
+    void pollMachine(const QString &label);
+    // The agents shown: this machine's, then each other machine's.
+    void showAgents();
+    // Copies what was added to the selected remote agent's transcript.
+    void syncTranscript();
     void launchAgent(const QString &pane, const QString &label, int attempt);
     void updateWorkspaceList();
     void nameStartedAgents(const QList<Agent> &agents);
@@ -254,7 +309,24 @@ private:
     QString m_herdrOverride, m_hyprctlOverride;
     AgentModel m_model;
     QHash<QString, int> m_counts;
+    // This machine's agents, as last listed.
     QList<Agent> m_listed;
+    // Other machines' agents, by machine, and how listing them goes.
+    QHash<QString, QList<Agent>> m_remote;
+    QList<Machine> m_machines;
+    struct MachineWatch {
+        QTimer *timer = nullptr;
+        bool listing = false;
+        int failures = 0;
+    };
+    QHash<QString, MachineWatch> m_machineWatch;
+    QString m_ssh;
+    QTimer m_machineList;
+    bool m_mirroring = false, m_mirrorBusy = false;
+    QTimer m_mirrorTimer;
+    QString m_mirrorRoot, m_mirrorKey, m_mirrorPath;
+    // How far the remote transcript is copied, in its own bytes; -1 for not yet.
+    qint64 m_mirrorOffset = -1;
     // The agents as last shown, before the user's order, and that order.
     QList<Agent> m_shown;
     QStringList m_order;

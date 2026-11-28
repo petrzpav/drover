@@ -152,6 +152,7 @@ esac
         QObject::connect(backend.get(), &Backend::listed, asker.get(), &Asker::agentsListed);
         QObject::connect(asker.get(), &Asker::askingChanged, backend.get(), [this] { backend->setAsking(asker->askingPanes()); });
         QObject::connect(asker.get(), &Asker::listingWanted, backend.get(), &Backend::refresh);
+        QObject::connect(backend.get(), &Backend::transcriptCopied, timeline.get(), &Timeline::reload);
         engine.reset(new QQmlApplicationEngine);
         QObject::connect(engine.get(), &QQmlEngine::quit, engine.get(), [this] { ++quits; });
         engine->rootContext()->setContextProperty("translator", translator.get());
@@ -183,6 +184,31 @@ esac
             if (auto *found = find(child, name))
                 return found;
         return nullptr;
+    }
+    // A phone among herdr's machines, with one agent in its pane w2:p1 (the
+    // same id as one here); ssh logs what it is asked and attaches like herdr.
+    void addPhone() {
+        const QString ssh = dir.filePath("ssh");
+        write(ssh, QString(R"sh(#!/bin/sh
+for last in "$@"; do :; done
+case "$last" in
+  *"workspace list"*)
+    echo '{"result":{"workspaces":[{"workspace_id":"w2","label":"notes"}]}}'
+    echo @@drover@@
+    echo '{"result":{"agents":[{"agent":"claude","agent_status":"working","cwd":"/root/notes","pane_id":"w2:p1","terminal_id":"term_77","terminal_title_stripped":"Sort the notes","workspace_id":"w2"}]}}'
+    echo @@drover@@
+    echo /root ;;
+  *"'attach'"*)
+    echo "ssh $*" >> '%1/log'
+    trap 'echo "ssh detached" >> "%1/log"; exit 0' HUP TERM INT
+    while :; do sleep 0.1; done ;;
+  *) echo "ssh $*" >> '%1/log'; echo '{"result":{"type":"ok"}}' ;;
+esac
+)sh").arg(dir.path()).toUtf8());
+        QFile::setPermissions(ssh, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        backend->setSsh(ssh);
+        backend->setMirrorDirectory(dir.filePath("mirror"));
+        backend->setMachines({{"pixel", "root", "100.1.2.3", 8022}});
     }
     void expand() {
         QMetaObject::invokeMethod(window, "setExpanded", Q_ARG(QVariant, true));
@@ -283,6 +309,30 @@ private slots:
         // Closing the panel detaches, so the pane gets herdr's size back.
         QMetaObject::invokeMethod(rig.window, "setExpanded", Q_ARG(QVariant, false));
         QTRY_VERIFY(rig.log().contains("detached term_2\n"));
+    }
+
+    void attachesToAgentsOnOtherMachines()
+    {
+        Rig rig(agents("idle", "working"));
+        rig.addPhone();
+        QTRY_COMPARE(rig.backend->agents()->count(), 3);
+        rig.expand();
+        QTRY_VERIFY(rig.log().contains("terminal attach term_1 --takeover\n"));
+        QVERIFY(rig.find("jumpButton")->isEnabled());
+        rig.backend->select("pixel/w2:p1");
+        QTRY_VERIFY(rig.log().contains("ssh -tt "));
+        QVERIFY(rig.log().contains("root@100.1.2.3 h=\"$HOME/.local/bin/herdr\"; [ -x \"$h\" ] || h=herdr; exec \"$h\" 'terminal' 'attach' 'term_77' '--takeover'\n"));
+        QVERIFY(!rig.log().contains("terminal attach term_77"));
+        QTRY_VERIFY(rig.log().contains("detached term_1\n"));
+        // What only works here hides; the header stays where it was.
+        QTRY_VERIFY(!rig.find("jumpButton")->isEnabled());
+        QCOMPARE(rig.find("jumpButton")->opacity(), 0.0);
+        QVERIFY(rig.find("jumpButton")->isVisible());
+        // Back to an agent here: herdr's own attach again.
+        rig.backend->select("w2:p1");
+        QTRY_VERIFY(rig.log().contains("terminal attach term_2 --takeover\n"));
+        QTRY_VERIFY(rig.log().contains("ssh detached\n"));
+        QTRY_VERIFY(rig.find("jumpButton")->isEnabled());
     }
 
     void keysReachTheAgent()

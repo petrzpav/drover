@@ -116,9 +116,10 @@ Rectangle {
         const text = field.text.trim().toLowerCase()
         const found = []
         for (const agent of backend.agents.rows)
-            if (text === "" || (agent.title + " " + agent.workspace).toLowerCase().includes(text))
+            if (text === "" || (agent.title + " " + agent.workspace + " " + agent.machine).toLowerCase().includes(text))
                 found.push({ id: "agent:" + agent.paneId, agent: true, pane: agent.paneId, label: agent.title,
-                             status: agent.status, workspace: agent.workspace, cwd: agent.cwd })
+                             status: agent.status, cwd: agent.cwd,
+                             workspace: agent.machine !== "" ? agent.machine + " · " + agent.workspace : agent.workspace })
         return found
     }
     readonly property var matches: agentMatches.concat(workspaceMatches)

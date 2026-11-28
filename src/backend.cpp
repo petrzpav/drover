@@ -14,6 +14,7 @@
 #include <QDBusObjectPath>
 #include <QDBusArgument>
 #include <QDir>
+#include <QDirIterator>
 #include <QUrl>
 #include <QUuid>
 #include <QFile>
@@ -42,6 +43,7 @@ Backend::Backend(const QString &herdr, const QString &hyprctl, QObject *parent)
         m_closeAction = readCloseAction(config);
         m_socketPath = qEnvironmentVariable("HERDR_SOCKET_PATH", QDir::homePath() + "/.config/herdr/herdr.sock");
         setOrderFile(QDir::homePath() + "/.local/state/drover/order");
+        m_ssh = QStandardPaths::findExecutable("ssh");
     }
     // A listing takes a few milliseconds, so a one-second poll is cheap and far
     // simpler than herdr's per-pane event subscriptions.
@@ -71,7 +73,20 @@ Backend::Backend(const QString &herdr, const QString &hyprctl, QObject *parent)
     m_noticeTimer.setInterval(5000);
     connect(&m_noticeTimer, &QTimer::timeout, this, [this] { setNotice({}, false); });
 
+    // herdr's saved machines change rarely; they are looked up now and then.
+    m_machineList.setInterval(5 * 60 * 1000);
+    connect(&m_machineList, &QTimer::timeout, this, &Backend::listMachines);
+    m_machineList.start();
+    m_mirrorRoot = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + "/drover/machines";
+    m_mirrorTimer.setInterval(1000);
+    connect(&m_mirrorTimer, &QTimer::timeout, this, &Backend::syncTranscript);
+    connect(this, &Backend::selectedChanged, this, [this] {
+        if (m_mirroring)
+            QTimer::singleShot(0, this, &Backend::syncTranscript);
+    });
+
     refresh();
+    listMachines();
 }
 
 // Looked up on every use, so installing herdr or Hyprland later needs no restart.
@@ -101,6 +116,11 @@ QString Backend::selectedKind() const {
 QString Backend::selectedSession() const {
     const int row = selectedIndex();
     return row < 0 ? QString() : m_model.agents().at(row).sessionId;
+}
+
+QString Backend::selectedMachine() const {
+    const int row = selectedIndex();
+    return row < 0 ? QString() : m_model.agents().at(row).machine;
 }
 
 QString Backend::selectedStatus() const {
@@ -139,6 +159,275 @@ void Backend::run(const QString &program, const QStringList &arguments, Done don
     });
     process->start(program, arguments);
     timer->start(timeout > 0 ? timeout : m_timeout);
+}
+
+QString Backend::shellQuote(const QString &text) {
+    QString quoted = text;
+    quoted.replace('\'', QStringLiteral("'\\''"));
+    return '\'' + quoted + '\'';
+}
+
+static const QString findRemoteHerdr = QStringLiteral(R"(h="$HOME/.local/bin/herdr"; [ -x "$h" ] || h=herdr; )");
+
+QString Backend::remoteHerdr(const QStringList &arguments) {
+    QString command = findRemoteHerdr + QStringLiteral("exec \"$h\"");
+    for (const QString &argument : arguments)
+        command += ' ' + shellQuote(argument);
+    return command;
+}
+
+// One connection per machine, kept open a while and shared by every call:
+// a call then takes tens of milliseconds instead of a new handshake. Nothing
+// may ask for a password or a host key; a machine that needs one is skipped.
+QStringList Backend::sshArguments(const Machine &machine) const {
+    const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    return {"-q",
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=4",
+            "-o", "ServerAliveInterval=10",
+            "-o", "ServerAliveCountMax=2",
+            "-o", "ControlMaster=auto",
+            "-o", "ControlPath=" + (runtime.isEmpty() ? QDir::tempPath() : runtime) + "/drover-ssh-%C",
+            "-o", "ControlPersist=300",
+            "-p", QString::number(machine.port),
+            machine.user.isEmpty() ? machine.host : machine.user + '@' + machine.host};
+}
+
+const Backend::Machine *Backend::machine(const QString &label) const {
+    for (const auto &machine : m_machines)
+        if (machine.label == label)
+            return &machine;
+    return nullptr;
+}
+
+void Backend::runHerdr(const QString &machineLabel, const QStringList &arguments, Done done, int timeout) {
+    if (machineLabel.isEmpty()) {
+        run(herdr(), arguments, done, timeout);
+        return;
+    }
+    const Machine *target = machine(machineLabel);
+    if (!target || m_ssh.isEmpty()) {
+        done(-1, {}, tr("%1 is not one of herdr's machines.").arg(machineLabel).toUtf8());
+        return;
+    }
+    run(m_ssh, sshArguments(*target) << remoteHerdr(arguments), done, timeout > 0 ? timeout : 8000);
+}
+
+QString Backend::attachProgram(const QString &machineLabel) const {
+    return machineLabel.isEmpty() ? herdr() : m_ssh;
+}
+
+QStringList Backend::attachArguments(const QString &machineLabel, const QString &terminalId) const {
+    const QStringList attach{"terminal", "attach", terminalId, "--takeover"};
+    if (machineLabel.isEmpty())
+        return attach;
+    const Machine *target = machine(machineLabel);
+    if (!target)
+        return {};
+    return QStringList{"-tt"} + sshArguments(*target) << remoteHerdr(attach);
+}
+
+QList<Backend::Machine> Backend::parseMachines(const QByteArray &json) {
+    QList<Machine> machines;
+    for (const auto &value : QJsonDocument::fromJson(json).array()) {
+        const auto object = value.toObject();
+        const QUrl target(object.value("target").toString());
+        const QString label = object.value("label").toString();
+        // Only plain names: the label prefixes pane ids and shows in the list.
+        static const QRegularExpression name("^[A-Za-z0-9_.-]+$");
+        if (!object.value("enabled").toBool(true) || target.scheme() != "ssh" || target.host().isEmpty()
+            || !name.match(label).hasMatch())
+            continue;
+        machines.append({label, target.userName(), target.host(), target.port(22)});
+    }
+    return machines;
+}
+
+void Backend::listMachines() {
+    const QString program = herdr();
+    if (m_ssh.isEmpty() || program.isEmpty())
+        return;
+    run(program, {"machine", "list", "--json"}, [this](int code, const QByteArray &out, const QByteArray &) {
+        if (code == 0)
+            setMachines(parseMachines(out));
+    });
+}
+
+// Each machine is listed every two seconds while it answers. After two
+// failures in a row (one lost answer doesn't count) its agents go, and it is
+// tried every fifteen seconds until it answers again (a phone asleep or away).
+void Backend::setMachines(const QList<Machine> &machines) {
+    if (machines == m_machines)
+        return;
+    m_machines = machines;
+    for (auto it = m_machineWatch.begin(); it != m_machineWatch.end();) {
+        if (!machine(it.key())) {
+            delete it->timer;
+            m_remote.remove(it.key());
+            it = m_machineWatch.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (const auto &machine : std::as_const(m_machines)) {
+        if (m_machineWatch.contains(machine.label))
+            continue;
+        auto *timer = new QTimer(this);
+        timer->setInterval(2000);
+        const QString label = machine.label;
+        connect(timer, &QTimer::timeout, this, [this, label] { pollMachine(label); });
+        m_machineWatch.insert(label, {timer, false, 0});
+        timer->start();
+        pollMachine(label);
+    }
+    showAgents();
+}
+
+QList<Agent> Backend::parseRemoteListing(const QByteArray &out, const QString &machine, QString *error) {
+    const QList<QByteArray> parts = out.split('\n');
+    QList<QByteArray> sections{{}};
+    for (const QByteArray &line : parts) {
+        if (line.trimmed() == "@@drover@@")
+            sections.append(QByteArray());
+        else
+            sections.last() += line + '\n';
+    }
+    if (sections.size() != 3) {
+        if (error)
+            *error = tr("unexpected answer from %1.").arg(machine);
+        return {};
+    }
+    QList<Agent> agents = parseAgents(sections.at(1).trimmed(), parseWorkspaces(sections.at(0).trimmed()),
+                                      QString::fromUtf8(sections.at(2)).trimmed(), error);
+    for (auto &agent : agents) {
+        agent.machine = machine;
+        agent.paneId = machine + '/' + agent.pane;
+    }
+    return agents;
+}
+
+void Backend::pollMachine(const QString &label) {
+    const Machine *target = machine(label);
+    auto watch = m_machineWatch.find(label);
+    if (!target || watch == m_machineWatch.end() || watch->listing || m_ssh.isEmpty())
+        return;
+    watch->listing = true;
+    const QString script = findRemoteHerdr
+        + QStringLiteral(R"("$h" workspace list && echo && echo @@drover@@ && "$h" agent list && echo && echo @@drover@@ && printf '%s\n' "$HOME")");
+    run(m_ssh, sshArguments(*target) << script, [this, label](int code, const QByteArray &out, const QByteArray &err) {
+        auto watch = m_machineWatch.find(label);
+        if (watch == m_machineWatch.end())
+            return;
+        watch->listing = false;
+        QString error = commandError(out, err, code);
+        QList<Agent> agents;
+        if (error.isEmpty())
+            agents = parseRemoteListing(out, label, &error);
+        if (!error.isEmpty()) {
+            if (++watch->failures >= 2) {
+                watch->timer->setInterval(15000);
+                if (m_remote.remove(label))
+                    showAgents();
+            }
+            return;
+        }
+        watch->failures = 0;
+        watch->timer->setInterval(2000);
+        if (!m_remote.contains(label) || m_remote.value(label) != agents) {
+            m_remote.insert(label, agents);
+            showAgents();
+        }
+    }, 8000);
+}
+
+QString Backend::transcripts() const {
+    const QString machine = selectedMachine();
+    return machine.isEmpty() ? QString() : m_mirrorRoot + '/' + machine + "/projects";
+}
+
+void Backend::setMirroring(bool on) {
+    if (on == m_mirroring)
+        return;
+    m_mirroring = on;
+    emit mirroringChanged();
+    if (on) {
+        m_mirrorTimer.start();
+        syncTranscript();
+    } else {
+        m_mirrorTimer.stop();
+    }
+}
+
+// The overview reads a transcript on another machine from a copy here: its
+// last few megabytes at first, then what is added, a second after it is.
+// A transcript that shrank (rewritten) is copied afresh.
+void Backend::syncTranscript() {
+    static const QRegularExpression valid("^[A-Za-z0-9_-]+$");
+    const int row = selectedIndex();
+    if (!m_mirroring || m_mirrorBusy || row < 0 || m_ssh.isEmpty())
+        return;
+    const Agent agent = m_model.agents().at(row);
+    const Machine *target = machine(agent.machine);
+    if (!target || agent.kind != QLatin1String("claude") || !valid.match(agent.sessionId).hasMatch())
+        return;
+    const QString key = agent.machine + '/' + agent.sessionId;
+    if (key != m_mirrorKey) {
+        m_mirrorKey = key;
+        m_mirrorOffset = -1;
+        m_mirrorPath.clear();
+    }
+    constexpr qint64 tail = 4 * 1024 * 1024, chunk = 4 * 1024 * 1024;
+    const QString script =
+        QStringLiteral(R"sh(f=$(ls -t "$HOME"/.claude/projects/*/%1.jsonl 2>/dev/null | head -n 1); [ -n "$f" ] || exit 3; )sh"
+                       R"sh(s=$(wc -c < "$f"); o=%2; if [ "$o" -lt 0 ] || [ "$o" -gt "$s" ]; then o=$((s > %3 ? s - %3 : 0)); fi; )sh"
+                       R"sh(printf '%s %s %s\n' "$s" "$o" "$(basename "$(dirname "$f")")"; tail -c +$((o + 1)) "$f" | head -c %4)sh")
+            .arg(agent.sessionId)
+            .arg(m_mirrorOffset)
+            .arg(tail)
+            .arg(chunk);
+    m_mirrorBusy = true;
+    const QString root = m_mirrorRoot + '/' + agent.machine + "/projects";
+    const QString session = agent.sessionId;
+    run(m_ssh, sshArguments(*target) << script, [this, key, root, session](int code, const QByteArray &out, const QByteArray &) {
+        m_mirrorBusy = false;
+        if (key != m_mirrorKey || code != 0)
+            return;
+        const qsizetype newline = out.indexOf('\n');
+        const QStringList head = QString::fromUtf8(out.left(qMax<qsizetype>(newline, 0))).split(' ');
+        static const QRegularExpression project("^[A-Za-z0-9_.-]+$");
+        if (newline < 0 || head.size() != 3 || !project.match(head.at(2)).hasMatch() || head.at(2).startsWith('.'))
+            return;
+        const qint64 size = head.at(0).toLongLong(), start = head.at(1).toLongLong();
+        QByteArray data = out.mid(newline + 1);
+        const qint64 received = data.size();
+        const QString path = root + '/' + head.at(2) + '/' + session + ".jsonl";
+        const bool fresh = m_mirrorOffset < 0 || start != m_mirrorOffset || path != m_mirrorPath;
+        if (fresh) {
+            // The tail starts in the middle of a line, which goes.
+            if (start > 0) {
+                const qsizetype first = data.indexOf('\n');
+                data = first < 0 ? QByteArray() : data.mid(first + 1);
+            }
+            QFile::remove(path);
+            QDir().mkpath(QFileInfo(path).absolutePath());
+            // Copies nobody looked at for a week go.
+            const QDateTime weekAgo = QDateTime::currentDateTime().addDays(-7);
+            QDirIterator old(root, {"*.jsonl"}, QDir::Files, QDirIterator::Subdirectories);
+            while (old.hasNext())
+                if (old.nextFileInfo().lastModified() < weekAgo)
+                    QFile::remove(old.filePath());
+        }
+        QFile file(path);
+        if (!file.open(fresh ? QIODevice::WriteOnly | QIODevice::Truncate : QIODevice::Append) || file.write(data) != data.size())
+            return;
+        m_mirrorPath = path;
+        m_mirrorOffset = start + received;
+        // An overview that read an older copy reads this one from the start.
+        if (fresh)
+            emit transcriptCopied();
+        if (m_mirrorOffset < size)
+            QTimer::singleShot(0, this, &Backend::syncTranscript);
+    }, 20000);
 }
 
 // herdr reports failures as {"error": {"code", "message"}} on stdout or
@@ -269,15 +558,15 @@ void Backend::sendPrompt(const QString &pane, const QString &text) {
     if (program.isEmpty() || text.trimmed().isEmpty() || row < 0 || !m_busy.isEmpty())
         return;
     const Agent &agent = m_model.agents().at(row);
-    const QString title = agent.title;
+    const QString title = agent.title, machine = agent.machine, raw = agent.pane;
     if (agent.status == QLatin1String("blocked")) {
         setNotice(tr("%1 is asking you something, so answer it first.").arg(title), true);
         emit promptSent(pane, false);
         return;
     }
     setBusy(QStringLiteral("prompt"));
-    run(program, {"pane", "read", pane, "--source", "visible", "--format", "ansi"},
-        [this, program, pane, text, title](int code, const QByteArray &out, const QByteArray &err) {
+    runHerdr(machine, {"pane", "read", raw, "--source", "visible", "--format", "ansi"},
+        [this, machine, raw, pane, text, title](int code, const QByteArray &out, const QByteArray &err) {
             if (code != 0) {
                 setBusy(QString());
                 setNotice(tr("Couldn't send it to %1: %2").arg(title, commandError(out, err, code)), true);
@@ -291,7 +580,7 @@ void Backend::sendPrompt(const QString &pane, const QString &text) {
                 emit promptSent(pane, false);
                 return;
             }
-            run(program, {"agent", "prompt", pane, text},
+            runHerdr(machine, {"agent", "prompt", raw, text},
                 [this, pane, title](int code, const QByteArray &out, const QByteArray &err) {
                     setBusy(QString());
                     if (code != 0) {
@@ -361,14 +650,20 @@ void Backend::setAsking(const QSet<QString> &panes) {
 }
 
 void Backend::applyAgents(const QList<Agent> &listedAgents) {
+    m_listed = listedAgents;
+    emit listed(listedAgents);
+    showAgents();
+}
+
+void Backend::showAgents() {
     // An agent whose question waits in drover asks you, whatever herdr sees
     // (Claude shows no dialog while drover holds the question).
-    m_listed = listedAgents;
-    QList<Agent> agents = listedAgents;
+    QList<Agent> agents = m_listed;
     for (auto &agent : agents)
         if (m_asking.contains(agent.paneId))
             agent.status = QStringLiteral("blocked");
-    emit listed(listedAgents);
+    for (const auto &machine : std::as_const(m_machines))
+        agents += m_remote.value(machine.label);
     const QString before = selectedTitle() + '\n' + selectedStatus() + '\n' + QString::number(selectedIndex()) + '\n'
                            + selectedKind() + '\n' + selectedSession();
     // An agent counts as ended once it has been missing for three seconds,
@@ -395,6 +690,8 @@ void Backend::applyAgents(const QList<Agent> &listedAgents) {
     m_shown = agents;
     agents = ordered(agents, m_order);
     m_model.setAgents(agents);
+    // Editors and shells beside agents are only ever opened here.
+    gone.erase(std::remove_if(gone.begin(), gone.end(), [](const Agent &a) { return !a.machine.isEmpty(); }), gone.end());
     if (!gone.isEmpty())
         closeEditorsOf(gone);
     // Missing agents are looked at again once their time is up.
@@ -502,7 +799,8 @@ void Backend::selectNext(int step) {
 }
 
 void Backend::jump() {
-    if (!m_busy.isEmpty() || m_selected.isEmpty())
+    // herdr can't be told which machine its window shows.
+    if (!m_busy.isEmpty() || m_selected.isEmpty() || !selectedMachine().isEmpty())
         return;
     const QString program = herdr();
     if (program.isEmpty()) {
@@ -568,7 +866,8 @@ void Backend::raiseHerdr() {
 void Backend::updateWorkspaceList() {
     QHash<QString, int> agents;
     for (const auto &agent : m_model.agents())
-        ++agents[agent.workspaceId];
+        if (agent.machine.isEmpty())
+            ++agents[agent.workspaceId];
     QList<QPair<QString, QString>> sorted;
     for (auto it = m_workspaces.begin(); it != m_workspaces.end(); ++it)
         sorted.append({it.value(), it.key()});
@@ -664,6 +963,8 @@ void Backend::openBeside(const QString &label, const QString &from, const QStrin
         return;
     }
     const Agent agent = m_model.agents().at(row);
+    if (!agent.machine.isEmpty())
+        return;
     const auto failed = [this, label](const QString &error) {
         setBusy({});
         setNotice((label == "editor" ? tr("Couldn't open the editor: %1") : tr("Couldn't open the terminal: %1")).arg(error), true);
@@ -729,7 +1030,7 @@ void Backend::toggleEditor() {
         emit editorChanged();
         return;
     }
-    if (m_selected.isEmpty())
+    if (m_selected.isEmpty() || !selectedMachine().isEmpty())
         return;
     if (QStandardPaths::findExecutable(m_editor).isEmpty()) {
         setNotice(tr("%1 is not installed.").arg(m_editor), true);
@@ -841,7 +1142,8 @@ void Backend::watchEvents() {
         return;
     QStringList panes;
     for (const auto &agent : m_model.agents())
-        panes << agent.paneId;
+        if (agent.machine.isEmpty())
+            panes << agent.pane;
     panes.sort();
     if (m_events && panes == m_watched)
         return;
@@ -1271,6 +1573,7 @@ QList<Agent> Backend::parseAgents(const QByteArray &json, const QHash<QString, Q
         const auto object = value.toObject();
         Agent agent;
         agent.paneId = object.value("pane_id").toString();
+        agent.pane = agent.paneId;
         agent.kind = object.value("agent").toString();
         agent.status = object.value("agent_status").toString("unknown");
         agent.terminalId = object.value("terminal_id").toString();

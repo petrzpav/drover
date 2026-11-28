@@ -120,6 +120,9 @@ Rectangle {
     // The overview follows the selected Claude agent while it shows.
     Binding { target: timeline; property: "session"; value: backend.selectedKind === "claude" ? backend.selectedSession : "" }
     Binding { target: timeline; property: "active"; value: panel.attached && panel.view === "overview" }
+    // An agent on another machine: its transcript is copied here to be read.
+    Binding { target: timeline; property: "remoteProjects"; value: backend.transcripts }
+    Binding { target: backend; property: "mirroring"; value: timeline.active && backend.selectedMachine !== "" }
 
     function statusLabel(status) {
         switch (status) {
@@ -462,16 +465,24 @@ Rectangle {
                                 shortcut: modelData.keys
                                 enabled: backend.selected !== ""
                                 busy: modelData.view === "editor" && backend.busy === "editor"
+                                // The editor runs here, beside the agent's pane:
+                                // for an agent on another machine, the frame
+                                // holds the other two.
+                                visible: modelData.view !== "editor" || backend.selectedMachine === ""
                                 onClicked: if (!current) panel.showView(modelData.view)
                             }
                         }
                     }
                 }
                 IconButton {
+                    objectName: "jumpButton"
                     icon: ""
                     hint: qsTr("Open the agent in herdr")
                     shortcut: "Ctrl+Shift+O"
-                    enabled: backend.selected !== ""
+                    // herdr's window can't be sent to another machine; the
+                    // button keeps its place, so the header doesn't move.
+                    enabled: backend.selected !== "" && backend.selectedMachine === ""
+                    opacity: backend.selectedMachine !== "" ? 0 : enabled ? 1 : 0.4
                     busy: backend.busy === "open"
                     onClicked: backend.jump()
                 }
@@ -553,9 +564,11 @@ Rectangle {
                         ? Math.round(terminalArea.areaHeight * 0.35) : 0
 
                     // Switching agents keeps the previous terminal on screen until
-                    // the new one has drawn, so nothing flashes blank.
+                    // the new one has drawn, so nothing flashes blank. The key
+                    // carries the agent's machine, so the previous terminal stays
+                    // on its own: terminal#round#machine.
                     readonly property string agentKey: panel.attached && !terminalArea.detached && backend.selectedTerminal !== ""
-                        && backend.herdrPath !== "" ? backend.selectedTerminal + "#" + panel.attachRound : ""
+                        && backend.herdrPath !== "" ? backend.selectedTerminal + "#" + panel.attachRound + "#" + backend.selectedMachine : ""
                     onAgentKeyChanged: {
                         if (agentKey === "") {
                             agentTerminals.clear()
@@ -580,6 +593,7 @@ Rectangle {
                             required property int index
                             readonly property bool newest: index === agentTerminals.count - 1
                             terminalId: key.split("#")[0]
+                            machine: key.split("#")[2]
                             // While the editor is still drawing, the agent stays in view.
                             visible: !backend.editing || !(panel.editorTerminal && panel.editorTerminal.ready)
                             opacity: !newest || ready ? 1 : 0

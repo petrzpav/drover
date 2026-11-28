@@ -17,13 +17,15 @@ QVariant AgentModel::data(const QModelIndex &index, int role) const {
     case StatusRole: return agent.status;
     case WorkspaceRole: return agent.workspace;
     case CwdRole: return agent.cwd;
+    case MachineRole: return agent.machine;
     }
     return {};
 }
 
 QHash<int, QByteArray> AgentModel::roleNames() const {
     return {{PaneIdRole, "paneId"}, {TitleRole, "title"},         {KindRole, "kind"},
-            {StatusRole, "status"}, {WorkspaceRole, "workspace"}, {CwdRole, "cwd"}};
+            {StatusRole, "status"}, {WorkspaceRole, "workspace"}, {CwdRole, "cwd"},
+            {MachineRole, "machine"}};
 }
 
 int AgentModel::indexOf(const QString &paneId) const {
@@ -86,6 +88,7 @@ QVariantList AgentModel::rows() const {
     QVariantList list;
     for (const Agent &agent : m_agents)
         list.append(QVariantMap{{"paneId", agent.paneId}, {"title", agent.title}, {"kind", agent.kind},
-                                {"status", agent.status}, {"workspace", agent.workspace}, {"cwd", agent.cwd}});
+                                {"status", agent.status}, {"workspace", agent.workspace}, {"cwd", agent.cwd},
+                                {"machine", agent.machine}});
     return list;
 }

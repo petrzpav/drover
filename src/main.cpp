@@ -194,6 +194,7 @@ int main(int argc, char *argv[]) {
     Timeline timeline;
     timeline.setSummaryModel(Timeline::readSummaryModel(QDir::homePath() + "/.config/drover/config"));
     QObject::connect(&translator, &Translator::changed, &timeline, &Timeline::reload);
+    QObject::connect(&backend, &Backend::transcriptCopied, &timeline, &Timeline::reload);
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);

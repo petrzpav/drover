@@ -840,6 +840,133 @@ private slots:
         QVERIFY(!backend.selectionLost());
     }
 
+    void readsHerdrsMachines()
+    {
+        // (moc reads a // in a raw string as a comment.)
+        const auto machine = [](const char *label, const QString &target, bool enabled) {
+            return QJsonObject{{"id", label}, {"label", label}, {"target", target}, {"enabled", enabled}};
+        };
+        const QString ssh = QStringLiteral("ssh:") + "//";
+        const auto machines = Backend::parseMachines(QJsonDocument(QJsonArray{
+            machine("pixel", ssh + "root@100.1.2.3:8022", true), machine("nas", ssh + "nas.lan", true),
+            machine("old", ssh + "old.lan", false), machine("two words", ssh + "x.lan", true),
+            machine("local", "file:" + QStringLiteral("//") + "/tmp", true)}).toJson());
+        QCOMPARE(machines.size(), 2);
+        QCOMPARE(machines[0].label, QString("pixel"));
+        QCOMPARE(machines[0].user, QString("root"));
+        QCOMPARE(machines[0].host, QString("100.1.2.3"));
+        QCOMPARE(machines[0].port, 8022);
+        QCOMPARE(machines[1].user, QString());
+        QCOMPARE(machines[1].port, 22);
+        QVERIFY(Backend::parseMachines("not json").isEmpty());
+    }
+
+    void quotesWordsForRemoteShells()
+    {
+        const QString text = "it's \"$HOME\" `rm -rf x` $(id) \\ ; & | \n next line";
+        QProcess shell;
+        shell.start("sh", {"-c", "printf %s " + Backend::shellQuote(text)});
+        QVERIFY(shell.waitForFinished());
+        QCOMPARE(QString::fromUtf8(shell.readAllStandardOutput()), text);
+    }
+
+    void watchesAgentsOnOtherMachines()
+    {
+        QTemporaryDir dir;
+        const QString ssh = fakeMachine(dir);
+        Backend backend(fakeHerdr(dir), dir.filePath("no-hyprctl"));
+        backend.setSsh(ssh);
+        backend.setMirrorDirectory(dir.filePath("mirror"));
+        backend.setMachines({{"pixel", "root", "100.1.2.3", 8022}});
+        QTRY_COMPARE(backend.agents()->count(), 4);
+        // The phone's pane w2:p1 is not this machine's w2:p1.
+        const int row = backend.agents()->indexOf("pixel/w2:p1");
+        QCOMPARE(row, 3);
+        const Agent phone = backend.agents()->agents().at(row);
+        QCOMPARE(phone.machine, QString("pixel"));
+        QCOMPARE(phone.pane, QString("w2:p1"));
+        QCOMPARE(phone.workspace, QString("phone"));
+        QCOMPARE(phone.cwd, QString("~/notes"));
+        QCOMPARE(phone.title, QString("Sort the notes"));
+        QCOMPARE(backend.working(), 2);
+        // The hooks and their answers are this machine's only.
+        QCOMPARE(backend.listedAgents().size(), 3);
+        QCOMPARE(backend.agents()->indexOf("w2:p1"), 1);
+        QVERIFY(machineLog(dir).contains("-p 8022 root@100.1.2.3"));
+
+        backend.select("pixel/w2:p1");
+        QCOMPARE(backend.selectedMachine(), QString("pixel"));
+        QCOMPARE(backend.transcripts(), dir.filePath("mirror") + "/pixel/projects");
+        QCOMPARE(backend.attachProgram("pixel"), ssh);
+        const QStringList attach = backend.attachArguments("pixel", "term_9");
+        QCOMPARE(attach.first(), QString("-tt"));
+        QVERIFY(attach.last().endsWith("exec \"$h\" 'terminal' 'attach' 'term_9' '--takeover'"));
+        QCOMPARE(backend.attachArguments(QString(), "term_1"), QStringList({"terminal", "attach", "term_1", "--takeover"}));
+
+        // A prompt goes to the phone's herdr, word for word.
+        QSignalSpy sent(&backend, &Backend::promptSent);
+        const QString text = "it's \"$HOME\" `date`";
+        backend.sendPrompt("pixel/w2:p1", text);
+        QTRY_COMPARE(sent.count(), 1);
+        QCOMPARE(sent.first().at(1).toBool(), true);
+        QVERIFY(remoteLog(dir).contains("agent\nprompt\nw2:p1\n" + text + "\n--\n"));
+        QVERIFY(!log(dir).contains("agent prompt"));
+
+        // herdr's window shows one machine; the editor runs here.
+        backend.jump();
+        backend.toggleEditor();
+        QCOMPARE(backend.busy(), QString());
+        QVERIFY(!remoteLog(dir).contains("focus") && !log(dir).contains("agent focus"));
+        QVERIFY(!remoteLog(dir).contains("split") && !log(dir).contains("pane split"));
+
+        // The phone goes away: its agents go after two failed listings, and
+        // this machine's stay.
+        write(dir.filePath("ssh.fail"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(backend.agents()->count(), 3, 10000);
+        QVERIFY(backend.selectionLost());
+        QCOMPARE(backend.agents()->indexOf("w2:p1"), 1);
+    }
+
+    void mirrorsTranscriptsOfOtherMachines()
+    {
+        QTemporaryDir dir;
+        const QString ssh = fakeMachine(dir);
+        const QString transcript = dir.filePath("remote/.claude/projects/-root-notes/s-phone.jsonl");
+        QDir().mkpath(QFileInfo(transcript).absolutePath());
+        write(transcript, "{\"n\":1}\n{\"n\":2}\n");
+        Backend backend(fakeHerdr(dir), dir.filePath("no-hyprctl"));
+        backend.setSsh(ssh);
+        backend.setMirrorDirectory(dir.filePath("mirror"));
+        backend.setMachines({{"pixel", "root", "100.1.2.3", 8022}});
+        QTRY_VERIFY(backend.agents()->indexOf("pixel/w2:p1") >= 0);
+        backend.select("pixel/w2:p1");
+        QSignalSpy copied(&backend, &Backend::transcriptCopied);
+        backend.setMirroring(true);
+        const QString copy = dir.filePath("mirror/pixel/projects/-root-notes/s-phone.jsonl");
+        QTRY_COMPARE(read(copy), QByteArray("{\"n\":1}\n{\"n\":2}\n"));
+        QCOMPARE(Timeline::findTranscript(backend.transcripts(), "s-phone"), copy);
+        // A copy made afresh is read afresh (an older one may have been read).
+        QCOMPARE(copied.count(), 1);
+
+        // What is added comes after it; a transcript rewritten shorter is copied afresh.
+        QFile file(transcript);
+        QVERIFY(file.open(QIODevice::Append));
+        file.write("{\"n\":3}\n");
+        file.close();
+        QTRY_COMPARE(read(copy), QByteArray("{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n"));
+        QCOMPARE(copied.count(), 1);
+        write(transcript, "{\"n\":9}\n");
+        QTRY_COMPARE(read(copy), QByteArray("{\"n\":9}\n"));
+        QCOMPARE(copied.count(), 2);
+
+        // Not while nobody looks.
+        backend.setMirroring(false);
+        QTest::qWait(100);
+        const int calls = machineLog(dir).count(".claude/projects");
+        QTest::qWait(1500);
+        QCOMPARE(machineLog(dir).count(".claude/projects"), calls);
+    }
+
     void doesOneThingAtATime()
     {
         QTemporaryDir dir;
@@ -2173,6 +2300,57 @@ esac
 )sh").arg(dir.path()).toUtf8());
         QFile::setPermissions(script, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
         return script;
+    }
+
+    // ssh to a phone: a shell with its own home, whose herdr logs each
+    // argument on a line of its own and knows one agent, in pane w2:p1.
+    static QString fakeMachine(QTemporaryDir &dir)
+    {
+        const QString home = dir.filePath("remote");
+        QDir().mkpath(home + "/.local/bin");
+        write(home + "/agents.json", QString(R"({"result":{"type":"agent_list","agents":[
+          {"agent":"claude","agent_status":"working","cwd":"%1/notes","pane_id":"w2:p1","terminal_id":"term_9",
+           "terminal_title_stripped":"Sort the notes","workspace_id":"w2",
+           "agent_session":{"agent":"claude","kind":"id","value":"s-phone"}}]}})").arg(home).toUtf8());
+        const QString herdr = home + "/.local/bin/herdr";
+        write(herdr, QString(R"sh(#!/bin/sh
+for word in "$@"; do printf '%s\n' "$word"; done >> '%1/log'
+echo -- >> '%1/log'
+case "$1 $2" in
+  "workspace list") echo '{"result":{"type":"workspace_list","workspaces":[{"workspace_id":"w2","label":"phone"}]}}' ;;
+  "agent list") cat '%1/agents.json' ;;
+  "pane read") printf 'done\n❯ \n' ;;
+  *) echo '{"result":{"type":"ok"}}' ;;
+esac
+)sh").arg(home).toUtf8());
+        QFile::setPermissions(herdr, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        const QString ssh = dir.filePath("ssh");
+        write(ssh, QString(R"sh(#!/bin/sh
+echo "$@" >> '%1/ssh.log'
+[ -e '%1/ssh.fail' ] && exit 255
+while [ $# -gt 1 ]; do
+  case "$1" in -o|-p) shift 2 ;; -*) shift ;; *) shift; break ;; esac
+done
+HOME='%2' exec sh -c "$1"
+)sh").arg(dir.path(), home).toUtf8());
+        QFile::setPermissions(ssh, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        return ssh;
+    }
+
+    static QString machineLog(QTemporaryDir &dir)
+    {
+        return QString::fromUtf8(read(dir.filePath("ssh.log")));
+    }
+
+    static QString remoteLog(QTemporaryDir &dir)
+    {
+        return QString::fromUtf8(read(dir.filePath("remote/log")));
+    }
+
+    static QByteArray read(const QString &path)
+    {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
     }
 
     static QString log(QTemporaryDir &dir)

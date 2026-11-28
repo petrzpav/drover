@@ -1161,7 +1161,8 @@ Rectangle {
                             event.accepted = true
                             return
                         }
-                        if (event.matches(StandardKey.Paste)) {
+                        // A picture goes as a path, which another machine can't read.
+                        if (event.matches(StandardKey.Paste) && backend.selectedMachine === "") {
                             const path = backend.saveClipboardImage()
                             if (path !== "") {
                                 input.insert(input.cursorPosition, path + " ")

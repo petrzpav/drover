@@ -10,6 +10,8 @@ import Drover
 Item {
     id: root
     required property string terminalId
+    // The saved herdr machine the terminal is on (over SSH); empty here.
+    property string machine: ""
     // The editor beside the agent rather than the agent: it gets Ctrl+P (the
     // desktop's binding is forwarded) and Ctrl+Shift+letters as such.
     property bool editor: false
@@ -49,8 +51,8 @@ Item {
         foreground: theme.foreground
         selectionColor: Qt.alpha(theme.foreground, 0.35)
         colors: theme.terminalPalette
-        program: backend.herdrPath
-        arguments: ["terminal", "attach", root.terminalId, "--takeover"]
+        program: backend.attachProgram(root.machine)
+        arguments: backend.attachArguments(root.machine, root.terminalId)
         // drover's own shortcuts; every other key belongs to the agent, or
         // the editor, which also takes Ctrl+P (its file finder) and Ctrl+B
         // (its file explorer); the shell keeps Ctrl+B too.

@@ -774,11 +774,11 @@ QVariant Timeline::data(const QModelIndex &index, int role) const {
 // there; a parked job whose record is gone for a moment (rewritten, the
 // job ending) stays followed while its transcript is there.
 QString Timeline::resolveFollowed() const {
-    const QString followed = followSession(m_sessions, m_session);
-    const bool stay = !m_followed.isEmpty() && m_followed != m_session && !findTranscript(m_projects, m_followed).isEmpty();
+    const QString followed = followSession(sessions(), m_session);
+    const bool stay = !m_followed.isEmpty() && m_followed != m_session && !findTranscript(projects(), m_followed).isEmpty();
     if (followed == m_session && stay)
         return m_followed;
-    if (followed != m_session && findTranscript(m_projects, followed).isEmpty())
+    if (followed != m_session && findTranscript(projects(), followed).isEmpty())
         return stay ? m_followed : m_session;
     return followed;
 }
@@ -827,6 +827,14 @@ void Timeline::setSession(const QString &session) {
         return;
     m_session = session;
     m_followed.clear();
+    emit sessionChanged();
+    restart();
+}
+
+void Timeline::setRemoteProjects(const QString &directory) {
+    if (directory == m_remoteProjects)
+        return;
+    m_remoteProjects = directory;
     emit sessionChanged();
     restart();
 }
@@ -916,7 +924,7 @@ void Timeline::poll() {
     }
     if (m_path.isEmpty()) {
         m_followed = resolveFollowed();
-        m_path = findTranscript(m_projects, m_followed);
+        m_path = findTranscript(projects(), m_followed);
         if (m_path.isEmpty()) {
             setState(QStringLiteral("missing"));
             return;

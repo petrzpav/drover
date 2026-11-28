@@ -11,6 +11,8 @@ Rectangle {
     required property string status
     required property string workspace
     required property string cwd
+    // The saved herdr machine it runs on (a phone, say); empty here.
+    required property string machine
     property bool selected: false
     // Picked up and carried over the others: solid, so they don't show
     // through it.
@@ -22,7 +24,7 @@ Rectangle {
     // The workspace is shown only when it says more than the folder does.
     readonly property bool workspaceIsFolder: cwd === "~/" + workspace || cwd.endsWith("/" + workspace)
                                               || cwd === "~" || workspace === ""
-    readonly property string place: workspaceIsFolder ? cwd : workspace + " · " + cwd
+    readonly property string place: (machine !== "" ? machine + " · " : "") + (workspaceIsFolder ? cwd : workspace + " · " + cwd)
 
     height: rowContent.implicitHeight + 18
     radius: theme.radius

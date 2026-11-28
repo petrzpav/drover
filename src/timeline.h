@@ -147,6 +147,9 @@ class Timeline : public QAbstractListModel {
     // Something the agent started still runs in the background.
     Q_PROPERTY(bool backgroundRunning READ backgroundRunning NOTIFY progressChanged)
     Q_PROPERTY(int count READ count NOTIFY countChanged)
+    // Where another machine's transcripts are copied to (drover mirrors the
+    // one shown); empty for this machine's own.
+    Q_PROPERTY(QString remoteProjects READ remoteProjects WRITE setRemoteProjects NOTIFY sessionChanged)
 
 public:
     // points: every summary point, batches: [{from, to, points}] (a batch's
@@ -175,6 +178,8 @@ public:
 
     // Where Claude keeps its transcripts, ~/.claude/projects; tests use their own.
     void setProjectsDirectory(const QString &directory) { m_projects = directory; }
+    QString remoteProjects() const { return m_remoteProjects; }
+    void setRemoteProjects(const QString &directory);
     // Where Claude notes its running sessions, ~/.claude/sessions.
     void setSessionsDirectory(const QString &directory) { m_sessions = directory; }
     // The session a conversation goes on in: Claude may park an interactive
@@ -248,7 +253,11 @@ private:
     QVariantMap rowOf(const TimelineParser::Turn &turn) const;
 
     QString m_session, m_path, m_state = QStringLiteral("none");
-    QString m_projects, m_sessions, m_followed;
+    QString m_projects, m_sessions, m_followed, m_remoteProjects;
+    // The transcripts read: this machine's, or a mirror of another's (whose
+    // parked jobs drover doesn't follow).
+    QString projects() const { return m_remoteProjects.isEmpty() ? m_projects : m_remoteProjects; }
+    QString sessions() const { return m_remoteProjects.isEmpty() ? m_sessions : QString(); }
     int m_ticks = 0;
     bool m_active = false;
     int m_generation = 0;

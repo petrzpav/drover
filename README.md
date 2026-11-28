@@ -73,7 +73,7 @@ The border flashes green when an agent finishes and red when one asks, and stays
 
 ![The panel: four agents, the selected one's terminal](docs/screenshot.png)
 
-Every agent of the local herdr session on the left (drag to reorder, kept after a restart), its live terminal on the right.
+Every agent of the local herdr session on the left, and of herdr's saved SSH machines (`herdr machine list`: a phone, a server), marked with the machine's name (drag to reorder, kept after a restart); its live terminal on the right. An agent on another machine has its terminal, overview and message field too; the editor and "Open in herdr" stay with local agents.
 
 | Key | Does |
 | --- | ---- |
@@ -173,7 +173,8 @@ if focus then focus:close(); hl.exec_cmd("drover pick") return end
 <summary>How it works</summary>
 
 - A transparent wlr-layer-shell surface (`layer-shell-qt`) on the top layer: it floats over windows on every workspace, hides under full-screen windows, and only the herd and the open panel take the pointer. It takes the keyboard only while the panel or the stage has it.
-- It lists agents whenever herdr's socket reports a change, and polls every 5 s (every second without events). Only the local herdr session; saved SSH machines take seconds per call.
+- It lists agents whenever herdr's socket reports a change, and polls every 5 s (every second without events).
+- Saved SSH machines are listed every 2 s over one shared SSH connection (`ControlMaster`, a call takes tens of milliseconds; `herdr --machine` takes seconds), with key authentication only. A machine that stops answering loses its agents after two tries and is tried every 15 s. Their terminals attach over `ssh -t`, and the overview reads a copy of the agent's transcript, fetched as it grows.
 - The terminal is drawn by drover on libvterm (`herdr terminal attach`), with no output buffering. The pane takes the panel's size while it's open.
 - The look comes from Omarchy: `colors.toml`, the Hyprland border, rounding and gaps, and your terminal's font (Ghostty, Alacritty, kitty or foot). Theme and language (English, Czech) switch live.
 - drover writes a Fresh theme from the Omarchy colors to `~/.config/fresh/themes/omarchy.json`; use it with `{ "theme": "omarchy.json" }` in Fresh's `config.json`.
