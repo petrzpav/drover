@@ -19,6 +19,9 @@ Rectangle {
     // The panel's words for an agent's state.
     property var statusLabel: (status) => status
     property alias filter: field.text
+    // Which agent to start in a workspace; defaults to backend.agentKind and
+    // cycles through backend.agentKinds with Tab or clicking the badge.
+    property string selectedKind: backend.agentKind
     readonly property color dim: Qt.alpha(theme.foreground, 0.55)
     // The workspace a first Ctrl+D marked for closing, by id: the list
     // refreshes every second, so an index could point at another one.
@@ -38,9 +41,18 @@ Rectangle {
     Behavior on opacity { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
     color: Qt.alpha(theme.background, 0.6)
 
+    function cycleKind(step) {
+        const kinds = backend.agentKinds
+        if (!kinds || kinds.length <= 1)
+            return
+        const index = kinds.indexOf(selectedKind)
+        const next = ((index < 0 ? 0 : index) + step + kinds.length) % kinds.length
+        selectedKind = kinds[next]
+    }
     function show() {
         field.text = ""
         highlighted = ""
+        selectedKind = backend.agentKind
         // At once, so an Enter right behind Ctrl+P already has its row.
         restoreHighlight()
         armed = ""
@@ -80,9 +92,9 @@ Rectangle {
             return
         }
         if (item.create)
-            backend.createWorkspace(field.text)
+            backend.createWorkspace(field.text, "", picker.selectedKind)
         else
-            backend.startAgent(item.id)
+            backend.startAgent(item.id, picker.selectedKind)
         close()
     }
     // The panel steps aside while the picker is open, and comes back after.
@@ -90,7 +102,7 @@ Rectangle {
         // Only a name no workspace has yet, as on the Create row.
         if (backend.busy !== "" || !matches.some(item => item.create))
             return
-        backend.chooseFolderAndCreate(field.text)
+        backend.chooseFolderAndCreate(field.text, picker.selectedKind)
     }
     // The first press marks the workspace, the second closes it.
     function remove(index) {
@@ -116,9 +128,9 @@ Rectangle {
         const text = field.text.trim().toLowerCase()
         const found = []
         for (const agent of backend.agents.rows)
-            if (text === "" || (agent.title + " " + agent.workspace + " " + agent.machine).toLowerCase().includes(text))
+            if (text === "" || (agent.title + " " + agent.workspace + " " + agent.machine + " " + agent.kind).toLowerCase().includes(text))
                 found.push({ id: "agent:" + agent.paneId, agent: true, pane: agent.paneId, label: agent.title,
-                             status: agent.status, cwd: agent.cwd,
+                             status: agent.status, cwd: agent.cwd, kind: agent.kind,
                              workspace: agent.machine !== "" ? agent.machine + " · " + agent.workspace : agent.workspace })
         return found
     }
@@ -231,13 +243,45 @@ Rectangle {
             anchors.margins: 14
             spacing: 10
 
-            Text {
+            RowLayout {
                 Layout.fillWidth: true
-                text: picker.agentMatches.length > 0 || backend.agents.count > 0
-                      ? qsTr("Go to an agent, or start %1 in a workspace").arg(backend.agentKind)
-                      : qsTr("Start %1 in a workspace").arg(backend.agentKind)
-                color: theme.foreground
-                elide: Text.ElideRight
+                spacing: 8
+                Text {
+                    Layout.fillWidth: true
+                    text: picker.agentMatches.length > 0 || backend.agents.count > 0
+                          ? qsTr("Go to an agent, or start %1 in a workspace").arg(picker.selectedKind)
+                          : qsTr("Start %1 in a workspace").arg(picker.selectedKind)
+                    color: theme.foreground
+                    elide: Text.ElideRight
+                }
+                Rectangle {
+                    id: kindBadge
+                    objectName: "pickerKindButton"
+                    visible: backend.agentKinds.length > 1
+                    implicitWidth: kindRow.implicitWidth + 14
+                    implicitHeight: kindRow.implicitHeight + 8
+                    radius: theme.radius
+                    color: kindHover.hovered ? Qt.alpha(theme.foreground, 0.14) : Qt.alpha(theme.foreground, 0.07)
+                    border.width: 1
+                    border.color: Qt.alpha(theme.border, 0.35)
+                    HoverHandler { id: kindHover; cursorShape: Qt.PointingHandCursor }
+                    TapHandler { onTapped: picker.cycleKind(1) }
+                    Row {
+                        id: kindRow
+                        anchors.centerIn: parent
+                        spacing: 6
+                        Text {
+                            textFormat: Text.PlainText
+                            text: picker.selectedKind
+                            color: theme.foreground
+                        }
+                        Text {
+                            textFormat: Text.PlainText
+                            text: "Tab"
+                            color: picker.dim
+                        }
+                    }
+                }
             }
 
             Rectangle {
@@ -262,7 +306,10 @@ Rectangle {
 
                     onTextChanged: { picker.armed = ""; picker.highlighted = "" }
                     Keys.onPressed: (event) => {
-                        if (event.key === Qt.Key_D && (event.modifiers & Qt.ControlModifier)) {
+                        if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) {
+                            event.accepted = true
+                            picker.cycleKind(event.key === Qt.Key_Backtab ? -1 : 1)
+                        } else if (event.key === Qt.Key_D && (event.modifiers & Qt.ControlModifier)) {
                             event.accepted = true
                             if (!event.isAutoRepeat)
                                 picker.remove(list.currentIndex)
@@ -425,13 +472,15 @@ Rectangle {
                 text: picker.armedItem
                       ? qsTr("Ctrl+D or Enter closes “%1” and everything in it · Esc keeps it").arg(picker.armedItem.label)
                       : picker.current && picker.current.create && picker.current.makeFolder
-                      ? qsTr("Enter makes the folder, creates it there and starts %1 · Ctrl+O picks another").arg(backend.agentKind)
+                      ? qsTr("Enter makes the folder, creates it there and starts %1 · Ctrl+O picks another").arg(picker.selectedKind)
                       : picker.current && picker.current.create && picker.current.found
-                      ? qsTr("Enter creates it there and starts %1 · Ctrl+O picks another folder").arg(backend.agentKind)
+                      ? qsTr("Enter creates it there and starts %1 · Ctrl+O picks another folder").arg(picker.selectedKind)
                       : picker.current && picker.current.create
-                      ? qsTr("Enter or Ctrl+O picks its folder, then %1 starts there · Esc closes").arg(backend.agentKind)
+                      ? qsTr("Enter or Ctrl+O picks its folder, then %1 starts there · Esc closes").arg(picker.selectedKind)
                       : picker.current && picker.current.agent
                       ? qsTr("Enter goes to it · Esc closes")
+                      : backend.agentKinds.length > 1
+                      ? qsTr("Enter starts %1 · Tab switches agent · Ctrl+D closes workspace").arg(picker.selectedKind)
                       : qsTr("Enter starts it in a new tab · Ctrl+D closes the workspace · Esc closes")
                 color: picker.armedItem ? theme.urgent : picker.dim
                 elide: Text.ElideRight

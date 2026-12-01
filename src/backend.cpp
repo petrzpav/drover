@@ -38,12 +38,18 @@ Backend::Backend(const QString &herdr, const QString &hyprctl, QObject *parent)
     if (herdr.isEmpty()) {
         const QString config = QDir::homePath() + "/.config/drover/config";
         m_agentKind = readAgentKind(config);
+        const QStringList configured = readAgentKinds(config);
+        m_agentKinds = configured.isEmpty() ? discoverAgentKinds(m_agentKind) : configured;
+        if (!m_agentKinds.contains(m_agentKind))
+            m_agentKinds.prepend(m_agentKind);
         m_indicator = readIndicator(config);
         m_editor = readEditor(config);
         m_closeAction = readCloseAction(config);
         m_socketPath = qEnvironmentVariable("HERDR_SOCKET_PATH", QDir::homePath() + "/.config/herdr/herdr.sock");
         setOrderFile(QDir::homePath() + "/.local/state/drover/order");
         m_ssh = QStandardPaths::findExecutable("ssh");
+    } else {
+        m_agentKinds = {m_agentKind};
     }
     // A listing takes a few milliseconds, so a one-second poll is cheap and far
     // simpler than herdr's per-pane event subscriptions.
@@ -326,8 +332,13 @@ void Backend::pollMachine(const QString &label) {
         if (!error.isEmpty()) {
             if (++watch->failures >= 2) {
                 watch->timer->setInterval(15000);
-                if (m_remote.remove(label))
+                if (m_remote.remove(label)) {
                     showAgents();
+                    QList<Agent> all = m_listed;
+                    for (const auto &m : std::as_const(m_machines))
+                        all += m_remote.value(m.label);
+                    emit listed(all);
+                }
             }
             return;
         }
@@ -336,6 +347,10 @@ void Backend::pollMachine(const QString &label) {
         if (!m_remote.contains(label) || m_remote.value(label) != agents) {
             m_remote.insert(label, agents);
             showAgents();
+            QList<Agent> all = m_listed;
+            for (const auto &m : std::as_const(m_machines))
+                all += m_remote.value(m.label);
+            emit listed(all);
         }
     }, 8000);
 }
@@ -595,6 +610,52 @@ void Backend::sendPrompt(const QString &pane, const QString &text) {
         });
 }
 
+void Backend::readPane(const QString &pane) {
+    const int row = m_model.indexOf(pane);
+    if (row < 0) {
+        emit paneRead(pane, {});
+        return;
+    }
+    const Agent &agent = m_model.agents().at(row);
+    if (agent.machine.isEmpty() && herdr().isEmpty()) {
+        emit paneRead(pane, {});
+        return;
+    }
+    runHerdr(agent.machine, {"pane", "read", agent.pane, "--source", "visible", "--format", "text"},
+        [this, pane](int code, const QByteArray &out, const QByteArray &) {
+            emit paneRead(pane, code == 0 ? QString::fromUtf8(out) : QString());
+        });
+}
+
+void Backend::answerTerminal(const QString &pane, const QString &text) {
+    const int row = m_model.indexOf(pane);
+    if (row < 0)
+        return;
+    const Agent agent = m_model.agents().at(row);
+    if (agent.machine.isEmpty() && herdr().isEmpty())
+        return;
+    const QString title = agent.title, machine = agent.machine, raw = agent.pane;
+    const auto sendEnter = [this, machine, raw, title] {
+        runHerdr(machine, {"pane", "send-keys", raw, "enter"},
+            [this, title](int code, const QByteArray &out, const QByteArray &err) {
+                if (code != 0)
+                    setNotice(tr("Couldn't answer %1: %2").arg(title, commandError(out, err, code)), true);
+            });
+    };
+    if (text.isEmpty()) {
+        sendEnter();
+        return;
+    }
+    runHerdr(machine, {"pane", "send-text", raw, text},
+        [this, title, sendEnter](int code, const QByteArray &out, const QByteArray &err) {
+            if (code != 0) {
+                setNotice(tr("Couldn't answer %1: %2").arg(title, commandError(out, err, code)), true);
+                return;
+            }
+            sendEnter();
+        });
+}
+
 void Backend::typeInto(const QString &pane, const QString &session, const QString &text) {
     const QString program = herdr();
     if (program.isEmpty() || text.isEmpty())
@@ -608,20 +669,24 @@ void Backend::typeInto(const QString &pane, const QString &session, const QStrin
         if (error.isEmpty())
             agents = parseAgents(out, m_workspaces, QDir::homePath(), &error);
         const auto agent = std::find_if(agents.cbegin(), agents.cend(), [&](const Agent &a) { return a.paneId == pane; });
-        if (!error.isEmpty() || agent == agents.cend() || agent->sessionId.isEmpty() || agent->sessionId != session) {
+        const bool sessionMismatch = !session.isEmpty() && (agent == agents.cend() || agent->sessionId != session);
+        if (!error.isEmpty() || agent == agents.cend() || sessionMismatch) {
             setNotice(tr("The agent that asked has gone, so the answer wasn't sent."), true);
             return;
         }
         const QString title = agent->title;
+        const QString kind = agent->kind;
         if (agent->status != "idle" && agent->status != "done") {
             setNotice(tr("%1 is busy again, so the answer wasn't sent.").arg(title), true);
             emit answerInPanel(pane);
             return;
         }
         run(program, {"pane", "read", pane, "--source", "visible", "--format", "ansi"},
-            [this, program, pane, text, title](int code, const QByteArray &out, const QByteArray &) {
-                // Typing after a draft would send the two together.
-                if (code != 0 || !promptIsEmpty(out)) {
+            [this, program, pane, text, title, kind](int code, const QByteArray &out, const QByteArray &) {
+                // Typing after a draft would send the two together. Claude's
+                // prompt is checked strictly; other agents use different glyphs.
+                const bool blocked = code != 0 || (kind == QLatin1String("claude") ? !promptIsEmpty(out) : promptHasDraft(out));
+                if (blocked) {
                     setNotice(tr("%1 has unsent text in its prompt, so answer it there.").arg(title), true);
                     emit answerInPanel(pane);
                     return;
@@ -651,7 +716,10 @@ void Backend::setAsking(const QSet<QString> &panes) {
 
 void Backend::applyAgents(const QList<Agent> &listedAgents) {
     m_listed = listedAgents;
-    emit listed(listedAgents);
+    QList<Agent> all = m_listed;
+    for (const auto &machine : std::as_const(m_machines))
+        all += m_remote.value(machine.label);
+    emit listed(all);
     showAgents();
 }
 
@@ -883,6 +951,31 @@ void Backend::updateWorkspaceList() {
     }
 }
 
+void Backend::setAgentKind(const QString &kind) {
+    m_agentKind = kind;
+    if (!kind.isEmpty()) {
+        QStringList next = m_agentKinds;
+        next.removeAll(kind);
+        next.prepend(kind);
+        setAgentKinds(next);
+    }
+}
+
+void Backend::setAgentKinds(const QStringList &kinds) {
+    QStringList clean;
+    for (const QString &k : kinds) {
+        const QString t = k.trimmed();
+        if (!t.isEmpty() && !clean.contains(t))
+            clean << t;
+    }
+    if (clean.isEmpty() && !m_agentKind.isEmpty())
+        clean << m_agentKind;
+    if (clean == m_agentKinds)
+        return;
+    m_agentKinds = clean;
+    emit agentKindsChanged();
+}
+
 QString Backend::readAgentKind(const QString &configFile) {
     QFile file(configFile);
     if (file.open(QIODevice::ReadOnly)) {
@@ -893,6 +986,39 @@ QString Backend::readAgentKind(const QString &configFile) {
             return match.captured(1);
     }
     return QStringLiteral("claude");
+}
+
+QStringList Backend::readAgentKinds(const QString &configFile) {
+    QFile file(configFile);
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    static const QRegularExpression line(R"re(^\s*agents\s*=\s*"?([a-z0-9_,\s-]+)"?\s*$)re",
+                                         QRegularExpression::MultilineOption);
+    const auto match = line.match(QString::fromUtf8(file.readAll()));
+    if (!match.hasMatch())
+        return {};
+    QStringList list;
+    for (const QString &part : match.captured(1).split(QRegularExpression(R"([,\s]+)"), Qt::SkipEmptyParts)) {
+        if (!list.contains(part))
+            list << part;
+    }
+    return list;
+}
+
+QStringList Backend::discoverAgentKinds(const QString &preferred) {
+    static const QStringList known{
+        "claude", "codex", "agy", "opencode", "pi", "gemini", "cursor", "copilot",
+        "devin", "cline", "omp", "mastracode", "kimi", "kiro", "droid", "amp",
+        "grok", "hermes", "kilo", "qodercli", "qwen", "letta", "maki", "muse"
+    };
+    QStringList found;
+    if (!preferred.isEmpty())
+        found << preferred;
+    for (const QString &kind : known) {
+        if (!found.contains(kind) && !QStandardPaths::findExecutable(kind).isEmpty())
+            found << kind;
+    }
+    return found;
 }
 
 QString Backend::readIndicator(const QString &configFile) {
@@ -1220,7 +1346,7 @@ QString Backend::agentName(const QString &label, const QString &suffix) {
     return slug.left(31 - suffix.size() - 1) + '-' + suffix;
 }
 
-void Backend::startAgent(const QString &workspaceId) {
+void Backend::startAgent(const QString &workspaceId, const QString &kind) {
     if (!m_busy.isEmpty() || workspaceId.isEmpty())
         return;
     const QString program = herdr();
@@ -1228,12 +1354,13 @@ void Backend::startAgent(const QString &workspaceId) {
         setNotice(tr("herdr is not installed."), true);
         return;
     }
+    const QString agentKind = kind.trimmed().isEmpty() ? m_agentKind : kind.trimmed();
     const QString label = m_workspaces.value(workspaceId, workspaceId);
     setBusy("start");
-    setNotice(tr("Starting %1 in %2…").arg(m_agentKind, label), false);
+    setNotice(tr("Starting %1 in %2…").arg(agentKind, label), false);
     // The new tab opens where the workspace already works.
     run(program, {"pane", "list", "--workspace", workspaceId},
-        [this, program, workspaceId, label](int, const QByteArray &out, const QByteArray &) {
+        [this, program, workspaceId, label, agentKind](int, const QByteArray &out, const QByteArray &) {
             QString cwd;
             for (const auto &value : QJsonDocument::fromJson(out).object().value("result").toObject()
                                          .value("panes").toArray()) {
@@ -1242,10 +1369,10 @@ void Backend::startAgent(const QString &workspaceId) {
                 if (cwd.isEmpty() || pane.value("focused").toBool())
                     cwd = paneCwd;
             }
-            QStringList arguments{"tab", "create", "--workspace", workspaceId, "--label", m_agentKind, "--no-focus"};
+            QStringList arguments{"tab", "create", "--workspace", workspaceId, "--label", agentKind, "--no-focus"};
             if (!cwd.isEmpty())
                 arguments << "--cwd" << cwd;
-            run(program, arguments, [this, label](int code, const QByteArray &out, const QByteArray &err) {
+            run(program, arguments, [this, label, agentKind](int code, const QByteArray &out, const QByteArray &err) {
                 const QString error = commandError(out, err, code);
                 const QString pane = QJsonDocument::fromJson(out).object().value("result").toObject()
                                          .value("root_pane").toObject().value("pane_id").toString();
@@ -1255,7 +1382,7 @@ void Backend::startAgent(const QString &workspaceId) {
                                   .arg(label, error.isEmpty() ? tr("herdr gave no pane.") : error), true);
                     return;
                 }
-                launchAgent(pane, label, 1);
+                launchAgent(pane, label, agentKind, 1);
             });
         });
 }
@@ -1292,7 +1419,7 @@ QVariantMap Backend::newWorkspace(const QString &text) const {
     return resolveNewWorkspace(text, m_home);
 }
 
-void Backend::createWorkspace(const QString &text, const QString &folder) {
+void Backend::createWorkspace(const QString &text, const QString &folder, const QString &kind) {
     QVariantMap workspace = newWorkspace(text);
     if (!m_busy.isEmpty() || workspace.isEmpty())
         return;
@@ -1303,6 +1430,7 @@ void Backend::createWorkspace(const QString &text, const QString &folder) {
         setNotice(tr("herdr is not installed."), true);
         return;
     }
+    const QString agentKind = kind.trimmed().isEmpty() ? m_agentKind : kind.trimmed();
     const QString label = workspace.value("label").toString();
     if (folder.isEmpty() && workspace.value("makeFolder").toBool()) {
         const QString path = workspace.value("cwd").toString();
@@ -1312,9 +1440,9 @@ void Backend::createWorkspace(const QString &text, const QString &folder) {
         }
     }
     setBusy("start");
-    setNotice(tr("Creating %1 and starting %2 there…").arg(label, m_agentKind), false);
+    setNotice(tr("Creating %1 and starting %2 there…").arg(label, agentKind), false);
     run(program, {"workspace", "create", "--label", label, "--cwd", workspace.value("cwd").toString(), "--no-focus"},
-        [this, label](int code, const QByteArray &out, const QByteArray &err) {
+        [this, label, agentKind](int code, const QByteArray &out, const QByteArray &err) {
             const QString error = commandError(out, err, code);
             // The new workspace's first pane is a shell, ready for the agent.
             const QString pane = QJsonDocument::fromJson(out).object().value("result").toObject()
@@ -1326,24 +1454,24 @@ void Backend::createWorkspace(const QString &text, const QString &folder) {
                 return;
             }
             refresh();
-            launchAgent(pane, label, 1);
+            launchAgent(pane, label, agentKind, 1);
         });
 }
 
-void Backend::chooseFolderAndCreate(const QString &text) {
+void Backend::chooseFolderAndCreate(const QString &text, const QString &kind) {
     const QVariantMap workspace = newWorkspace(text);
     if (!m_busy.isEmpty() || workspace.isEmpty())
         return;
     const QString label = workspace.value("label").toString();
     setBusy("folder");
     emit folderPickerOpened();
-    auto done = [this, text](const QString &folder, const QString &error) {
+    auto done = [this, text, kind](const QString &folder, const QString &error) {
         setBusy({});
         if (!error.isEmpty())
             setNotice(tr("Couldn't open the folder picker: %1").arg(error), true);
         emit folderPickerClosed(!folder.isEmpty(), text);
         if (!folder.isEmpty())
-            createWorkspace(text, folder);
+            createWorkspace(text, folder, kind);
     };
     const QString title = tr("Folder for %1").arg(label);
     const QString start = workspace.value("cwd").toString();
@@ -1478,7 +1606,10 @@ bool Backend::meaningfulTitle(const QString &title, const QString &kind) {
         return false;
     // What agents call their terminal before they know the task.
     static const QStringList generic{"claude", "claude code", "codex", "opencode", "gemini", "gemini cli",
-                                     "amp", "cursor", "cursor agent", "pi", "droid", "aider"};
+                                     "agy", "antigravity", "antigravity-cli", "amp", "cursor", "cursor agent",
+                                     "pi", "droid", "aider", "copilot", "cline", "devin", "omp", "mastracode",
+                                     "kimi", "kiro", "grok", "hermes", "kilo", "qodercli", "qwen", "letta",
+                                     "maki", "muse"};
     return text != kind.toLower() && !generic.contains(text);
 }
 
@@ -1520,29 +1651,29 @@ void Backend::nameStartedAgents(const QList<Agent> &agents) {
     }
 }
 
-void Backend::launchAgent(const QString &pane, const QString &label, int attempt) {
+void Backend::launchAgent(const QString &pane, const QString &label, const QString &kind, int attempt) {
     const QString name = agentName(label, QString::number(QDateTime::currentMSecsSinceEpoch() % 46656, 36));
     // herdr waits until the agent is ready for input, up to 30 seconds.
-    run(herdr(), {"agent", "start", name, "--kind", m_agentKind, "--pane", pane},
-        [this, pane, label, name, attempt](int code, const QByteArray &out, const QByteArray &err) {
+    run(herdr(), {"agent", "start", name, "--kind", kind, "--pane", pane},
+        [this, pane, label, kind, name, attempt](int code, const QByteArray &out, const QByteArray &err) {
             const QString error = commandError(out, err, code);
             // Blocked at startup (a trust prompt, say) still means started:
             // its question shows in the panel.
             if (error.isEmpty() || errorCode(out, err) == "agent_not_ready") {
                 m_unnamed.insert(pane, name);
                 setBusy({});
-                setNotice(tr("Started %1 in %2.").arg(m_agentKind, label), false);
+                setNotice(tr("Started %1 in %2.").arg(kind, label), false);
                 m_pendingSelect = pane;
                 refresh();
                 return;
             }
             // A brand-new tab's shell may not be at its prompt yet.
             if (attempt < 3 && code != TimedOut) {
-                QTimer::singleShot(1000, this, [this, pane, label, attempt] { launchAgent(pane, label, attempt + 1); });
+                QTimer::singleShot(1000, this, [this, pane, label, kind, attempt] { launchAgent(pane, label, kind, attempt + 1); });
                 return;
             }
             setBusy({});
-            setNotice(tr("Couldn't start %1 in %2: %3").arg(m_agentKind, label, error), true);
+            setNotice(tr("Couldn't start %1 in %2: %3").arg(kind, label, error), true);
         },
         45000);
 }

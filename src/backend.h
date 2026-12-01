@@ -66,8 +66,11 @@ class Backend : public QObject {
     Q_PROPERTY(QString busy READ busy NOTIFY busyChanged)
     // herdr's workspaces, by label: [{id, label, agents}], for the picker.
     Q_PROPERTY(QVariantList workspaces READ workspaces NOTIFY workspacesChanged)
-    // The agent the picker starts, from ~/.config/drover/config (agent = ...).
+    // The default agent the picker starts, from ~/.config/drover/config (agent = ...).
     Q_PROPERTY(QString agentKind READ agentKind CONSTANT)
+    // All agents the picker offers to start (agents = ... in the config, or
+    // the herdr-supported ones installed on PATH, with agentKind first).
+    Q_PROPERTY(QStringList agentKinds READ agentKinds NOTIFY agentKindsChanged)
     // How the pill shows the herd: "dots" (counts), "bars" or "sheep" (indicator = ... in the config).
     Q_PROPERTY(QString indicator READ indicator WRITE setIndicator NOTIFY indicatorChanged)
     // The editor beside the selected agent, in its herdr tab: whether the
@@ -112,8 +115,12 @@ public:
     QString busy() const { return m_busy; }
     QVariantList workspaces() const { return m_workspaceList; }
     QString agentKind() const { return m_agentKind; }
-    void setAgentKind(const QString &kind) { m_agentKind = kind; }
+    void setAgentKind(const QString &kind);
+    QStringList agentKinds() const { return m_agentKinds; }
+    void setAgentKinds(const QStringList &kinds);
     static QString readAgentKind(const QString &configFile);
+    static QStringList readAgentKinds(const QString &configFile);
+    static QStringList discoverAgentKinds(const QString &preferred);
     QString indicator() const { return m_indicator; }
     void setIndicator(const QString &style);
     static QString readIndicator(const QString &configFile);
@@ -171,9 +178,16 @@ public:
     // asking you.
     void setAsking(const QSet<QString> &panes);
     // Types an answer into an agent's pane and presses Enter, when it is
-    // still that session, done or idle, and its prompt is empty; otherwise
-    // says why not (and asks for the agent in the panel, answerInPanel).
+    // still that session (if one is given), done or idle, and its prompt is
+    // empty; otherwise says why not (and asks for the agent in the panel,
+    // answerInPanel).
     Q_INVOKABLE void typeInto(const QString &pane, const QString &session, const QString &text);
+    // Answers a blocked prompt on any agent's terminal (local or remote):
+    // types the text and presses Enter while the agent is still blocked.
+    Q_INVOKABLE void answerTerminal(const QString &pane, const QString &text);
+    // Reads the visible screen of an agent's pane (local or remote) as plain
+    // text, for the stage's universal fallback when an agent is blocked.
+    Q_INVOKABLE void readPane(const QString &pane);
     // Sends a prompt to an agent (herdr agent prompt): one at work takes it
     // as it goes on, as when typed. Not over a draft in its prompt, and not
     // while it asks something; promptSent tells whether it went.
@@ -212,21 +226,22 @@ public:
     Q_INVOKABLE void toggleShell();
     Q_INVOKABLE void closeShell();
     Q_INVOKABLE void shellClosed();
-    // Opens a tab in the workspace and starts the default agent in it, then
-    // selects that agent.
-    Q_INVOKABLE void startAgent(const QString &workspaceId);
+    // Opens a tab in the workspace and starts the given (or default) agent in
+    // it, then selects that agent.
+    Q_INVOKABLE void startAgent(const QString &workspaceId, const QString &kind = QString());
     // What the picker would create for this text: {label, cwd, folder, found,
     // makeFolder}, with folder shown as ~/…, found true when the text names an
     // existing folder and makeFolder when it names one drover can make; an
     // empty map for blank text.
     Q_INVOKABLE QVariantMap newWorkspace(const QString &text) const;
     // Creates a workspace from the picker's text, in the given folder or the
-    // one the text names, and starts the default agent in its first pane,
-    // then selects that agent.
-    Q_INVOKABLE void createWorkspace(const QString &text, const QString &folder = QString());
+    // one the text names, and starts the given (or default) agent in its first
+    // pane, then selects that agent.
+    Q_INVOKABLE void createWorkspace(const QString &text, const QString &folder = QString(),
+                                     const QString &kind = QString());
     // Asks for the new workspace's folder in the desktop's folder picker (the
     // xdg portal), then creates it there; folderPickerClosed tells whether.
-    Q_INVOKABLE void chooseFolderAndCreate(const QString &text);
+    Q_INVOKABLE void chooseFolderAndCreate(const QString &text, const QString &kind = QString());
     // Tests replace the portal: start folder in, chosen folder (or empty) out.
     using FolderChooser = std::function<void(const QString &start, const QString &title,
                                              std::function<void(const QString &folder, const QString &error)>)>;
@@ -269,9 +284,12 @@ signals:
     void noticeChanged();
     void busyChanged();
     void workspacesChanged();
+    void agentKindsChanged();
     void jumped();
-    // Every listing of the agents, as herdr reported it.
+    // Every listing of the agents (local and remote), as herdr reported it.
     void listed(const QList<Agent> &agents);
+    // Visible plain text of a pane requested via readPane().
+    void paneRead(const QString &pane, const QString &text);
     // An answer couldn't be typed for the user; they answer in the panel.
     void answerInPanel(const QString &pane);
     void promptSent(const QString &pane, bool sent);
@@ -292,7 +310,7 @@ private:
     void showAgents();
     // Copies what was added to the selected remote agent's transcript.
     void syncTranscript();
-    void launchAgent(const QString &pane, const QString &label, int attempt);
+    void launchAgent(const QString &pane, const QString &label, const QString &kind, int attempt);
     void updateWorkspaceList();
     void nameStartedAgents(const QList<Agent> &agents);
     void setError(const QString &error);
@@ -355,6 +373,7 @@ private:
     QStringList m_watched;
     QTimer m_eventRefresh, m_vanishCheck;
     QString m_agentKind, m_pendingSelect, m_closeAction, m_socketPath;
+    QStringList m_agentKinds;
     QString m_home = QDir::homePath();
     bool m_noticeIsError = false, m_listing = false;
     bool m_selectionLost = false;

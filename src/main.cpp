@@ -55,32 +55,67 @@ int runHook(int argc, char *argv[]) {
     return 0;
 }
 
-// `drover hooks install|uninstall|status`: drover's hooks in the user's
-// Claude settings.
+// `drover hooks install|uninstall|status [claude|agy|all]`: drover's hooks in
+// supported agents' global settings (Claude Code and Antigravity CLI).
 int runHooks(int argc, char *argv[]) {
     QCoreApplication app(argc, argv);
     const QString action = argc > 2 ? QString::fromLocal8Bit(argv[2]) : QStringLiteral("status");
-    const QString settings = qEnvironmentVariable("CLAUDE_CONFIG_DIR", QDir::homePath() + "/.claude") + "/settings.json";
-    QString error;
-    if (action == "install") {
-        error = Hook::install(settings);
-        if (error.isEmpty())
-            printf("Added drover's hooks to %s. Agents started from now on ask on drover's stage.\n", qPrintable(settings));
-    } else if (action == "uninstall") {
-        error = Hook::uninstall(settings);
-        if (error.isEmpty())
-            printf("Took drover's hooks out of %s.\n", qPrintable(settings));
-    } else if (action == "status") {
-        printf("%s\n", Hook::installed(settings) ? "installed" : "not installed");
-    } else {
-        fprintf(stderr, "usage: drover hooks [install|uninstall|status]\n");
+    const QString target = argc > 3 ? QString::fromLocal8Bit(argv[3]).toLower() : QStringLiteral("all");
+    if (action != "install" && action != "uninstall" && action != "status") {
+        fprintf(stderr, "usage: drover hooks [install|uninstall|status] [claude|agy|all]\n");
         return 1;
     }
-    if (!error.isEmpty()) {
-        fprintf(stderr, "drover: %s\n", qPrintable(error));
+    if (target != "all" && target != "claude" && target != "agy") {
+        fprintf(stderr, "drover: unknown agent '%s' (supported: claude, agy, all)\n", qPrintable(target));
         return 1;
     }
-    return 0;
+    const QString claudeDir = qEnvironmentVariable("CLAUDE_CONFIG_DIR", QDir::homePath() + "/.claude");
+    const QString claudeSettings = claudeDir + "/settings.json";
+    const QString agyDir = QDir::homePath() + "/.gemini/config";
+    const QString agyHooks = agyDir + "/hooks.json";
+    const bool hasAgy = !QStandardPaths::findExecutable("agy").isEmpty() || QDir(agyDir).exists();
+    const bool doClaude = target == "claude" || target == "all";
+    const bool doAgy = target == "agy" || (target == "all" && hasAgy);
+
+    if (action == "status") {
+        if (target == "claude") {
+            printf("%s\n", Hook::installed(claudeSettings) ? "installed" : "not installed");
+        } else if (target == "agy") {
+            printf("%s\n", Hook::installedAgy(agyHooks) ? "installed" : "not installed");
+        } else {
+            printf("claude: %s\n", Hook::installed(claudeSettings) ? "installed" : "not installed");
+            if (doAgy)
+                printf("agy: %s\n", Hook::installedAgy(agyHooks) ? "installed" : "not installed");
+        }
+        return 0;
+    }
+
+    int rc = 0;
+    if (doClaude) {
+        const QString error = action == "install" ? Hook::install(claudeSettings) : Hook::uninstall(claudeSettings);
+        if (!error.isEmpty()) {
+            fprintf(stderr, "drover: claude: %s\n", qPrintable(error));
+            rc = 1;
+        } else if (action == "install") {
+            printf("Added drover's hooks to %s. Claude agents started from now on ask on drover's stage.\n",
+                   qPrintable(claudeSettings));
+        } else {
+            printf("Took drover's hooks out of %s.\n", qPrintable(claudeSettings));
+        }
+    }
+    if (doAgy) {
+        const QString error = action == "install" ? Hook::installAgy(agyHooks) : Hook::uninstallAgy(agyHooks);
+        if (!error.isEmpty()) {
+            fprintf(stderr, "drover: agy: %s\n", qPrintable(error));
+            rc = 1;
+        } else if (action == "install") {
+            printf("Added drover's hook to %s. Antigravity agents started from now on send end-of-turn questions to drover's stage.\n",
+                   qPrintable(agyHooks));
+        } else {
+            printf("Took drover's hook out of %s.\n", qPrintable(agyHooks));
+        }
+    }
+    return rc;
 }
 
 } // namespace
@@ -184,6 +219,9 @@ int main(int argc, char *argv[]) {
     asker.setLook(Asker::readLook(QDir::homePath() + "/.config/drover/config"));
     asker.setReplies(Asker::readReplies(QDir::homePath() + "/.config/drover/config"));
     QObject::connect(&asker, &Asker::typeRequested, &backend, &Backend::typeInto);
+    QObject::connect(&asker, &Asker::paneReadRequested, &backend, &Backend::readPane);
+    QObject::connect(&backend, &Backend::paneRead, &asker, &Asker::setPaneText);
+    QObject::connect(&asker, &Asker::terminalAnswerRequested, &backend, &Backend::answerTerminal);
     QObject::connect(&asker, &Asker::listingWanted, &backend, &Backend::refresh);
     if (!asker.listen(Hook::serverName()))
         fprintf(stderr, "drover: can't listen on %s, so agents ask in their terminals\n", qPrintable(Hook::serverName()));

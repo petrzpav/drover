@@ -121,6 +121,8 @@ case "$1 $2" in
   "workspace list") cat '%1/ws.json' ;;
   "agent list") cat '%1/agents.json' ;;
   "pane list") cat '%1/panes.json' ;;
+  "pane read") if [ -e '%1/pane-read.out' ]; then cat '%1/pane-read.out'; fi ;;
+  "tab create") echo '{"result":{"root_pane":{"pane_id":"w1:p9"}}}' ;;
   "pane split")
     case "$*" in
       *down*) echo '{"result":{"pane":{"pane_id":"w1:p10","terminal_id":"term_10","tab_id":"w1:t1"}}}' ;;
@@ -2131,6 +2133,55 @@ private slots:
             QVERIFY2(!panel.intersects(pill), qPrintable(QString("offset %1,%2").arg(offset.x()).arg(offset.y())));
             QVERIFY(panel.left() >= 0 && panel.top() >= 0 && panel.right() <= width && panel.bottom() <= height);
         }
+    }
+
+    void pickerSwitchesAgentKindWithTab()
+    {
+        Rig rig(agents("working", "idle"));
+        rig.backend->setAgentKinds({"claude", "codex", "agy"});
+        rig.expand();
+        QTest::keyClick(rig.window, Qt::Key_P, Qt::ControlModifier);
+        auto *field = rig.find("pickerField");
+        auto *badge = rig.find("pickerKindButton");
+        QTRY_VERIFY(field->hasActiveFocus());
+        QVERIFY(badge && badge->isVisible());
+
+        // Tab cycles from claude -> codex.
+        QTest::keyClick(rig.window, Qt::Key_Tab);
+        rig.type("garden");
+        QTest::keyClick(rig.window, Qt::Key_Return);
+        QTRY_VERIFY(rig.log().contains("agent start ") && rig.log().contains("--kind codex"));
+    }
+
+    void blockedNonClaudeAgentComesOnStageViaTerminalFallback()
+    {
+        Rig rig(R"({"result":{"agents":[
+          {"agent":"codex","agent_status":"working","cwd":"/a","pane_id":"w1:p1","terminal_id":"term_1","terminal_title_stripped":"Fix the gate","workspace_id":"w1"}]}})", 1);
+        rig.asker->setBlockedDelay(20);
+        QObject::connect(rig.asker.get(), &Asker::paneReadRequested, rig.backend.get(), &Backend::readPane);
+        QObject::connect(rig.backend.get(), &Backend::paneRead, rig.asker.get(), &Asker::setPaneText);
+        QSignalSpy answered(rig.asker.get(), &Asker::terminalAnswerRequested);
+
+        auto *stage = rig.find("askStage");
+        QVERIFY(!stage->isVisible());
+
+        // Codex becomes blocked: stage appears with its terminal prompt.
+        write(rig.dir.filePath("pane-read.out"), "Run cargo test? [y/N]\n");
+        write(rig.dir.filePath("agents.json"), R"({"result":{"agents":[
+          {"agent":"codex","agent_status":"blocked","cwd":"/a","pane_id":"w1:p1","terminal_id":"term_1","terminal_title_stripped":"Fix the gate","workspace_id":"w1"}]}})");
+        rig.backend->refresh();
+
+        QTRY_VERIFY(stage->isVisible());
+        QTRY_VERIFY(rig.find("stageQuestion")->property("text").toString().contains("Run cargo test?"));
+
+        QMetaObject::invokeMethod(rig.window, "toggle");
+        QTRY_VERIFY(rig.find("stageOwnField")->hasActiveFocus());
+        rig.type("y");
+        QTest::keyClick(rig.window, Qt::Key_Return);
+        QTRY_COMPARE(answered.size(), 1);
+        QCOMPARE(answered.at(0).at(0).toString(), QString("w1:p1"));
+        QCOMPARE(answered.at(0).at(1).toString(), QString("y"));
+        QTRY_VERIFY(!stage->isVisible());
     }
 };
 

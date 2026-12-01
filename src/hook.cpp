@@ -138,6 +138,37 @@ QString lastLines(const QString &message, int limit) {
     return text;
 }
 
+QString lastAgyMessage(const QString &transcriptPath) {
+    if (transcriptPath.isEmpty())
+        return {};
+    QFile file(transcriptPath);
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    // Read the tail of the transcript so large sessions stay fast.
+    constexpr qint64 tailBytes = 256 * 1024;
+    if (file.size() > tailBytes) {
+        file.seek(file.size() - tailBytes);
+        file.readLine();
+    }
+    const QList<QByteArray> lines = file.readAll().split('\n');
+    for (auto it = lines.crbegin(); it != lines.crend(); ++it) {
+        const QByteArray raw = it->trimmed();
+        if (raw.isEmpty())
+            continue;
+        const QJsonObject obj = QJsonDocument::fromJson(raw).object();
+        const QString type = obj.value("type").toString();
+        const QString source = obj.value("source").toString();
+        if (type == "PLANNER_RESPONSE" || source == "MODEL") {
+            for (const char *field : {"response", "text", "content"}) {
+                const QString text = obj.value(field).toString().trimmed();
+                if (!text.isEmpty())
+                    return text;
+            }
+        }
+    }
+    return {};
+}
+
 QJsonObject request(const QJsonObject &input, const QHash<QString, QString> &env) {
     const QString pane = env.value("HERDR_PANE_ID");
     if (pane.isEmpty())
@@ -145,6 +176,31 @@ QJsonObject request(const QJsonObject &input, const QHash<QString, QString> &env
     // A subagent's tool call: its parent agent is the one in the pane.
     if (!input.value("agent_id").toString().isEmpty())
         return {};
+
+    // Antigravity CLI (agy) uses camelCase hook payloads (hookEventName).
+    if (input.contains("hookEventName") && !input.contains("hook_event_name")) {
+        const QString agyEvent = input.value("hookEventName").toString();
+        if (agyEvent != "Stop")
+            return {};
+        if (input.value("continuationActive").toBool())
+            return {};
+        const QString reason = input.value("terminationReason").toString();
+        if (!reason.isEmpty() && reason != "NO_TOOL_CALL")
+            return {};
+        QString text = input.value("lastAssistantMessage").toString();
+        if (text.isEmpty())
+            text = lastAgyMessage(input.value("transcriptPath").toString());
+        if (!endsWithQuestion(text))
+            return {};
+        return QJsonObject{
+            {"kind", "reply"},
+            {"pane", pane},
+            {"session", input.value("conversationId").toString()},
+            {"cwd", input.value("cwd").toString()},
+            {"input", QJsonObject{{"text", lastLines(plainText(text))}, {"yesNo", yesNoQuestion(text)}}},
+        };
+    }
+
     const QString event = input.value("hook_event_name").toString();
     const QString tool = input.value("tool_name").toString();
     const QJsonObject toolInput = input.value("tool_input").toObject();
@@ -386,6 +442,38 @@ bool installed(const QString &settingsFile) {
             return false;
     }
     return true;
+}
+
+QString installAgy(const QString &hooksFile) {
+    QJsonObject root;
+    if (const QString error = load(hooksFile, &root); !error.isEmpty())
+        return error;
+    const QJsonObject handler{{"type", "command"}, {"command", command}, {"timeout", 10}};
+    root.insert("drover", QJsonObject{{"Stop", QJsonArray{handler}}});
+    return save(hooksFile, root);
+}
+
+QString uninstallAgy(const QString &hooksFile) {
+    QJsonObject root;
+    if (const QString error = load(hooksFile, &root); !error.isEmpty())
+        return error;
+    if (!root.contains("drover"))
+        return {};
+    root.remove("drover");
+    return save(hooksFile, root);
+}
+
+bool installedAgy(const QString &hooksFile) {
+    QJsonObject root;
+    if (!load(hooksFile, &root).isEmpty())
+        return false;
+    const QJsonObject drover = root.value("drover").toObject();
+    if (drover.isEmpty() || !drover.value("enabled").toBool(true))
+        return false;
+    for (const auto &handler : drover.value("Stop").toArray())
+        if (handler.toObject().value("command").toString().contains("drover hook"))
+            return true;
+    return false;
 }
 
 } // namespace Hook

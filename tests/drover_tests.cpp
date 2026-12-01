@@ -2203,6 +2203,124 @@ echo ok
         QCOMPARE(backend.agents()->agents().at(0).status, before);
     }
 
+    void readsAgentKindsFromConfigAndStartsChosenKind()
+    {
+        QTemporaryDir dir;
+        const QString config = dir.filePath("config");
+        write(config, "agent = agy\nagents = claude, codex agy\n");
+        QCOMPARE(Backend::readAgentKind(config), QString("agy"));
+        QCOMPARE(Backend::readAgentKinds(config), (QStringList{"claude", "codex", "agy"}));
+
+        const QString herdr = fakeHerdr(dir);
+        write(dir.filePath("pane-list.out"), R"({"result":{"panes":[{"pane_id":"w1:p1","cwd":"/home/ann/garden"}]}})");
+        write(dir.filePath("tab-create.out"), R"({"result":{"root_pane":{"pane_id":"w1:p9"}}})");
+        Backend backend(herdr, dir.filePath("no-hyprctl"));
+        backend.setAgentKinds({"claude", "codex", "agy"});
+        QTRY_VERIFY(backend.agents()->count() > 0);
+        backend.startAgent("w1", "codex");
+        QTRY_VERIFY(backend.busy().isEmpty());
+        QFile log(dir.filePath("log"));
+        QVERIFY(log.open(QIODevice::ReadOnly));
+        const QString calls = QString::fromUtf8(log.readAll());
+        QVERIFY2(calls.contains("agent start ") && calls.contains("--kind codex --pane w1:p9"), qPrintable(calls));
+    }
+
+    void handlesAgyStopHookAndInstallsAgyHooks()
+    {
+        QTemporaryDir dir;
+        // Direct lastAssistantMessage in camelCase Stop payload.
+        const QJsonObject direct{{"hookEventName", "Stop"}, {"conversationId", "conv-1"},
+                                 {"terminationReason", "NO_TOOL_CALL"}, {"cwd", "/work"},
+                                 {"lastAssistantMessage", "Done.\n\nShall I deploy?"}};
+        const QJsonObject req = Hook::request(direct, pane("w1:p1"));
+        QCOMPARE(req.value("kind").toString(), QString("reply"));
+        QCOMPARE(req.value("session").toString(), QString("conv-1"));
+        QVERIFY(req.value("input").toObject().value("yesNo").toBool());
+        QVERIFY(req.value("input").toObject().value("text").toString().endsWith("Shall I deploy?"));
+
+        // continuationActive or non-NO_TOOL_CALL termination is ignored.
+        QJsonObject cont = direct;
+        cont.insert("continuationActive", true);
+        QVERIFY(Hook::request(cont, pane("w1:p1")).isEmpty());
+        QJsonObject err = direct;
+        err.insert("terminationReason", "ERROR");
+        QVERIFY(Hook::request(err, pane("w1:p1")).isEmpty());
+
+        // Fallback to transcriptPath when lastAssistantMessage is absent.
+        const QString transcript = dir.filePath("transcript.jsonl");
+        write(transcript,
+              "{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":\"hi\"}\n"
+              "{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"response\":\"Which branch should I push?\"}\n");
+        const QJsonObject fromTranscript{{"hookEventName", "Stop"}, {"conversationId", "conv-2"},
+                                         {"terminationReason", "NO_TOOL_CALL"}, {"transcriptPath", transcript}};
+        const QJsonObject req2 = Hook::request(fromTranscript, pane("w1:p1"));
+        QCOMPARE(req2.value("kind").toString(), QString("reply"));
+        QVERIFY(!req2.value("input").toObject().value("yesNo").toBool());
+        QVERIFY(req2.value("input").toObject().value("text").toString().contains("Which branch"));
+
+        // Install/uninstall preserves other hooks in hooks.json.
+        const QString hooksFile = dir.filePath("hooks.json");
+        write(hooksFile, R"({"other":{"Stop":[{"type":"command","command":"echo hi"}]}})");
+        QCOMPARE(Hook::installAgy(hooksFile), QString());
+        QVERIFY(Hook::installedAgy(hooksFile));
+        QVERIFY(QFile::exists(hooksFile + ".drover-backup"));
+        QFile after(hooksFile);
+        QVERIFY(after.open(QIODevice::ReadOnly));
+        const QJsonObject installedObj = QJsonDocument::fromJson(after.readAll()).object();
+        QVERIFY(installedObj.contains("other"));
+        QVERIFY(installedObj.contains("drover"));
+
+        QCOMPARE(Hook::uninstallAgy(hooksFile), QString());
+        QVERIFY(!Hook::installedAgy(hooksFile));
+        QFile removed(hooksFile);
+        QVERIFY(removed.open(QIODevice::ReadOnly));
+        const QJsonObject removedObj = QJsonDocument::fromJson(removed.readAll()).object();
+        QVERIFY(removedObj.contains("other"));
+        QVERIFY(!removedObj.contains("drover"));
+    }
+
+    void askerUniversalTerminalFallbackForAnyBlockedAgent()
+    {
+        QCOMPARE(Asker::terminalExcerpt("\x1b[32mRun npm test?\x1b[0m\n[y/N]\n───────\n\n"),
+                 QString("Run npm test?\n[y/N]"));
+
+        Asker asker;
+        asker.setBlockedDelay(20);
+        QSignalSpy reads(&asker, &Asker::paneReadRequested);
+        QSignalSpy answers(&asker, &Asker::terminalAnswerRequested);
+
+        Agent codex = agent("w3:p2", "blocked", "");
+        codex.kind = "codex";
+        codex.title = "Refactor parser";
+        asker.agentsListed({codex});
+        QTRY_COMPARE(reads.size(), 1);
+        QCOMPARE(reads.at(0).at(0).toString(), QString("w3:p2"));
+
+        asker.setPaneText("w3:p2", "Apply patch to parser.cpp?\nPress y to confirm");
+        QCOMPARE(asker.current().value("kind").toString(), QString("terminal"));
+        QCOMPARE(asker.current().value("agentKind").toString(), QString("codex"));
+        QVERIFY(asker.current().value("text").toString().contains("Apply patch"));
+
+        // Answering sends the text and suppresses re-triggering during the same blocked episode.
+        asker.answerTerminal(asker.current().value("id").toInt(), "y");
+        QCOMPARE(answers.size(), 1);
+        QCOMPARE(answers.at(0).at(0).toString(), QString("w3:p2"));
+        QCOMPARE(answers.at(0).at(1).toString(), QString("y"));
+        QVERIFY(asker.current().isEmpty());
+
+        asker.agentsListed({codex});
+        QTest::qWait(60);
+        QCOMPARE(reads.size(), 1);
+        QVERIFY(asker.current().isEmpty());
+
+        // Leaving blocked and entering blocked again triggers a fresh prompt.
+        codex.status = "working";
+        asker.agentsListed({codex});
+        codex.status = "blocked";
+        asker.agentsListed({codex});
+        QTRY_COMPARE(reads.size(), 2);
+    }
+
 private:
 
     static QJsonObject question()

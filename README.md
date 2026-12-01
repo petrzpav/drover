@@ -15,8 +15,8 @@ A tiny live herd of your [herdr](https://herdr.dev) agents on every
 
 ## Why Drover
 
-- 🐑 **A herd on every workspace.** One pixel sheep per agent: working ones wander, done ones graze in the pen, the asking one stands under a `?`.
-- 💬 **Answer where you are.** Claude's questions and permission prompts come on a small stage. Press `1`–`9`.
+- 🐑 **A herd on every workspace.** One pixel sheep per agent: working ones wander, done ones graze in the pen, the asking one stands under a `?`. Works with any agent herdr supports (`claude`, `codex`, `agy`, `opencode`, `pi`, …).
+- 💬 **Answer where you are.** Questions and permission prompts come on a small stage — via structured hooks where supported, or automatically from any blocked agent's terminal. Press `1`–`9` or type your answer.
 - 📋 **Walls of text, summed up.** Each turn becomes 1–3 points, a small drawing when it helps, and a station on a metro line.
 - 🖥️ **A real terminal, one click away.** The agent's herdr pane in a panel: colors, menus, `Shift+Tab`, `Esc`, `Ctrl+C`.
 - ✏️ **An editor beside every agent.** `Alt+E` opens [Fresh](https://github.com/sinelaw/fresh) in its folder.
@@ -26,7 +26,7 @@ A tiny live herd of your [herdr](https://herdr.dev) agents on every
 
 ```sh
 sudo pacman -U https://github.com/petrzpav/drover/releases/download/v0.9.2/drover-0.9.2-1-x86_64.pkg.tar.zst
-drover hooks install    # Claude's questions on drover's stage
+drover hooks install    # optional: structured stage hooks for Claude and agy
 ```
 
 It needs `herdr`; `fresh-editor` (AUR) adds the editor. From source:
@@ -57,13 +57,15 @@ The border flashes green when an agent finishes and red when one asks, and stays
 - An agent's question jumps onto a card beside the herd. `1`–`9` picks an option, the last row takes your own words.
 - Permission prompts: yes, yes and don't ask again, no, or no with what to do instead.
 - A plain question at the end of a turn ("Shall I push it?") comes too; drover types your answer into the terminal.
+- Any other agent that becomes `blocked` in herdr (local or over SSH) shows the bottom of its visible terminal on the stage — type an answer or press `Ctrl+O` to open it in the panel.
 - It never steals the keyboard: click it or press `Super+H`. `Esc` leaves it to the terminal.
 - While the panel is open, questions wait; the agent shows as asking in the list.
 
 <details>
 <summary>How the stage hooks work</summary>
 
-- `drover hooks install` (also `uninstall`, `status`) adds three Claude Code hooks to `~/.claude/settings.json` and keeps the rest; the old file stays as `settings.json.drover-backup`. Restart running agents, or review the change under `/hooks` in them.
+- `drover hooks install` (also `uninstall`, `status`, optionally for `claude`, `agy`, or `all`) adds drover's hooks to supported agents' global configs (`~/.claude/settings.json`, `~/.gemini/config/hooks.json`) and keeps the rest; the old file stays as `*.drover-backup`. Restart running agents, or review the change under `/hooks` in them.
+- For any other agent (or prompt without a hook) that enters `blocked` in herdr, drover reads the bottom of its visible terminal onto the stage so you can reply directly or press `Ctrl+O` to open it in the panel.
 - `drover hook` hands the question to drover over a local socket and waits. It stays silent, and Claude shows its own dialog, when drover isn't running, the session isn't a herdr agent (scripts, `claude -p`), you are looking at that agent, or the options carry previews or ask to approve a plan.
 - While drover holds a question, herdr shows the agent as working. After `ask_hold` seconds the question goes back to the terminal. A permission prompt shows in both places at once.
 
@@ -81,9 +83,9 @@ Every agent of the local herdr session on the left, and of herdr's saved SSH mac
 | `Super+Alt+H` | The panel over the whole screen, and back |
 | `Ctrl+Alt+B` | Switch between the terminal and the conversation in points |
 | `Alt+↑` `Alt+↓` | Pick an agent |
-| `Ctrl+B` | Show or hide the agent list (its button turns red when another agent asks); drover's, not Claude's |
+| `Ctrl+B` | Show or hide the agent list (its button turns red when another agent asks); drover's, not the agent's |
 | `Alt+E` | Switch between the agent and its editor; `Ctrl+;` there opens a shell below |
-| `Ctrl+P` | Go to a running agent, or start one in a workspace; `Ctrl+O` picks a folder, `Ctrl+D` twice closes a workspace |
+| `Ctrl+P` | Go to a running agent, or start one in a workspace (`Tab` switches agent, `Ctrl+O` picks a folder, `Ctrl+D` twice closes a workspace) |
 | `Ctrl+Shift+O` | Open the agent in herdr |
 | `Shift`+drag, `Ctrl+Shift+C` `V` | Select, copy, paste |
 | `F1` | All shortcuts |
@@ -129,8 +131,10 @@ Other keys, the mouse wheel and clicks go to the agent, as in herdr. drover reme
 ```ini
 # sheep, bars (default) or dots
 indicator = sheep
-# what Ctrl+P starts: claude (default), codex, …
+# what Ctrl+P starts by default: claude (default), codex, agy, …
 agent = claude
+# agents offered when pressing Tab in Ctrl+P (default: installed herdr agents)
+# agents = claude, agy, codex, opencode, pi
 # the editor beside an agent: fresh (default), micro, …
 editor = fresh
 # how the sheep comes on stage: fence (default) or spotlight
@@ -156,8 +160,8 @@ drover quit
 <details>
 <summary>Workspace picker</summary>
 
-- `Ctrl+P` lists running agents first, the one you were at highlighted, so `Ctrl+P` `Enter` switches back and forth. Typing narrows them by title or workspace.
-- Below are the workspaces: `Enter` opens a new tab in one, in the folder it works in, and starts the default agent.
+- `Ctrl+P` lists running agents first, the one you were at highlighted, so `Ctrl+P` `Enter` switches back and forth. Typing narrows them by title, workspace or agent kind.
+- Below are the workspaces: `Enter` opens a new tab in one, in the folder it works in, and starts the selected agent (your default `agent`, or press `Tab` / click the badge to switch among `agents`).
 - A new name adds a **Create** row: `Enter` opens the folder picker, unless the text is a folder under your home (`~/Work/orchard`). A missing folder inside an existing one shows **new folder** and is made first.
 - `Ctrl+D` or the trash button marks a workspace; a second press runs `herdr workspace close`, or `close_action`.
 - Hyprland bindings that take `Ctrl+P` globally can pass it on while drover's panel has the keyboard, marked by `$XDG_RUNTIME_DIR/drover.focus`:

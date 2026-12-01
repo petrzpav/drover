@@ -30,6 +30,8 @@ FocusScope {
     readonly property bool isQuestion: request.kind === "question"
     // A turn that ended with a question: the answer is typed into the pane.
     readonly property bool isReply: request.kind === "reply"
+    // Universal fallback: herdr reports the agent is blocked (no structured hook).
+    readonly property bool isTerminal: request.kind === "terminal"
     readonly property var questions: isQuestion ? request.questions : []
     property int step: 0
     property var answers: []
@@ -187,6 +189,8 @@ FocusScope {
             give(text)
         else if (isReply)
             answerReply(text)
+        else if (isTerminal)
+            answerTerminalPrompt(text)
         else
             decide("deny", text)
     }
@@ -213,6 +217,12 @@ FocusScope {
         const id = request.id
         leave(true)
         asker.replyWith(id, text)
+    }
+
+    function answerTerminalPrompt(text) {
+        const id = request.id
+        leave(true)
+        asker.answerTerminal(id, text)
     }
 
     function back() {
@@ -486,6 +496,8 @@ FocusScope {
                           + "<font color='" + Qt.alpha(theme.foreground, 0.55) + "'> · "
                           + stage.html(stage.isQuestion ? (stage.question.header || qsTr("asks you"))
                                        : stage.isReply ? qsTr("asks you")
+                                       : stage.isTerminal ? ((stage.request.agentKind && !(stage.request.title || "").toLowerCase().includes(stage.request.agentKind.toLowerCase()))
+                                                             ? stage.request.agentKind + " · " + qsTr("asks you") : qsTr("asks you"))
                                        : qsTr("wants to use %1").arg(stage.request.tool || ""))
                           + "</font>"
                 }
@@ -534,9 +546,10 @@ FocusScope {
                     // question is last and always shows.
                     Item {
                         Layout.fillWidth: true
-                        implicitHeight: stage.isReply ? Math.min(questionText.implicitHeight, 8 * questionMetrics.lineSpacing)
-                                                      : questionText.implicitHeight
-                        clip: stage.isReply
+                        readonly property bool multiline: stage.isReply || stage.isTerminal
+                        implicitHeight: multiline ? Math.min(questionText.implicitHeight, 8 * questionMetrics.lineSpacing)
+                                                  : questionText.implicitHeight
+                        clip: multiline
                         FontMetrics { id: questionMetrics; font: questionText.font }
                         Text {
                             id: questionText
@@ -545,11 +558,12 @@ FocusScope {
                             anchors.right: parent.right
                             anchors.bottom: parent.bottom
                             wrapMode: Text.Wrap
-                            maximumLineCount: stage.isReply ? 1000 : 4
-                            elide: stage.isReply ? Text.ElideNone : Text.ElideRight
+                            maximumLineCount: parent.multiline ? 1000 : 4
+                            elide: parent.multiline ? Text.ElideNone : Text.ElideRight
                             color: theme.foreground
                             text: stage.isQuestion ? (stage.question.question || "")
                                 : stage.isReply ? (stage.request.text || "")
+                                : stage.isTerminal ? (stage.request.text || qsTr("Waiting for your answer in the terminal."))
                                 : qsTr("Allow %1?").arg(stage.request.tool || "")
                         }
                     }
@@ -685,15 +699,23 @@ FocusScope {
                                     Keys.onShortcutOverride: (event) => {
                                         event.accepted = event.key === Qt.Key_Escape || event.key === Qt.Key_Return
                                                        || event.key === Qt.Key_Enter
+                                                       || (event.key === Qt.Key_O && (event.modifiers & Qt.ControlModifier))
                                     }
                                     Keys.onPressed: (event) => {
                                         if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                                             stage.submitOwn()
                                             event.accepted = true
+                                        } else if (event.key === Qt.Key_O && (event.modifiers & Qt.ControlModifier)) {
+                                            stage.openInPanel()
+                                            event.accepted = true
                                         } else if (event.key === Qt.Key_Escape || event.key === Qt.Key_Up) {
-                                            keys.forceActiveFocus()
-                                            if (event.key === Qt.Key_Up)
-                                                stage.highlighted = Math.max(0, ownRow.index - 1)
+                                            if (event.key === Qt.Key_Escape && stage.options.length === 0) {
+                                                stage.toTerminal()
+                                            } else {
+                                                keys.forceActiveFocus()
+                                                if (event.key === Qt.Key_Up)
+                                                    stage.highlighted = Math.max(0, ownRow.index - 1)
+                                            }
                                             event.accepted = true
                                         }
                                     }
@@ -704,7 +726,8 @@ FocusScope {
                                     visible: ownAnswer.text === ""
                                     elide: Text.ElideRight
                                     color: Qt.alpha(theme.foreground, 0.4)
-                                    text: stage.isQuestion || stage.isReply ? qsTr("Your own answer…")
+                                    text: stage.isTerminal ? qsTr("Type an answer…")
+                                        : stage.isQuestion || stage.isReply ? qsTr("Your own answer…")
                                                                             : qsTr("No, and do this instead…")
                                 }
                                 TapHandler { onTapped: { stage.takeKeyboard(); ownAnswer.forceActiveFocus() } }
@@ -731,6 +754,7 @@ FocusScope {
                     text: !stage.hasKeyboard ? qsTr("Click to answer, or press drover's key")
                         : stage.isQuestion && stage.question.multiSelect
                           ? qsTr("1–%1 tick · Enter send · Esc terminal").arg(stage.rows)
+                          : stage.isTerminal ? qsTr("Enter send · Ctrl+O open · Esc later")
                           : stage.isReply && stage.options.length === 0 ? qsTr("Enter send · Esc later")
                           : stage.isReply ? qsTr("1–%1 pick · Esc later").arg(stage.rows)
                           : qsTr("1–%1 pick · Esc terminal").arg(stage.rows)

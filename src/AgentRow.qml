@@ -8,6 +8,7 @@ Rectangle {
     required property int index
     required property string paneId
     required property string title
+    required property string kind
     required property string status
     required property string workspace
     required property string cwd
@@ -25,6 +26,7 @@ Rectangle {
     readonly property bool workspaceIsFolder: cwd === "~/" + workspace || cwd.endsWith("/" + workspace)
                                               || cwd === "~" || workspace === ""
     readonly property string place: (machine !== "" ? machine + " · " : "") + (workspaceIsFolder ? cwd : workspace + " · " + cwd)
+    readonly property bool showKind: kind !== "" && !title.toLowerCase().includes(kind.toLowerCase())
 
     height: rowContent.implicitHeight + 18
     radius: theme.radius
@@ -62,7 +64,7 @@ Rectangle {
             Text {
                 Layout.fillWidth: true
                 textFormat: Text.PlainText
-                text: row.statusText + " · " + row.place
+                text: row.statusText + (row.showKind ? " · " + row.kind : "") + " · " + row.place
                 color: Qt.alpha(theme.foreground, 0.55)
                 elide: Text.ElideMiddle
             }

@@ -15,25 +15,19 @@ class QLocalServer;
 class QLocalSocket;
 class QTimer;
 
-// The agents' questions on drover's stage. Each `drover hook` (see hook.h)
-// that reaches drover is one request, shown one at a time, oldest first,
-// until the user answers it in drover, it goes back to the terminal, or the
-// agent stops waiting for it.
-//
-// A question (Claude's AskUserQuestion) waits only here: Claude shows no
-// dialog meanwhile. So it goes straight back to the terminal when the user
-// is already looking at the agent, and after a while (ask_hold) if nobody
-// answers, so the herdr window and its remote clients can answer it too.
-//
-// A permission prompt shows in the terminal as well; when it is answered
-// there, herdr sees the agent working again and the stage lets it go.
+// The agents' questions on drover's stage. Requests arrive either from a
+// structured agent hook (`drover hook`, see hook.h) or from drover's universal
+// herdr fallback when any agent without a hook enters the `blocked` state.
+// They are shown one at a time, oldest first (dialogs/permissions, then
+// blocked terminal prompts, then end-of-turn questions), until the user
+// answers, passes it back to the terminal, or the agent stops waiting.
 class Asker : public QObject {
     Q_OBJECT
-    // The request on stage: {id, kind ("question", "permission" or "reply"),
-    // pane, title, workspace, questions [{question, header, multiSelect,
-    // options [{label, description}]}], tool, detail, always, text (the end
-    // of the agent's message), yesNo (a yes answers it)}; empty when
-    // nothing asks.
+    // The request on stage: {id, kind ("question", "permission", "terminal" or
+    // "reply"), pane, title, workspace, cwd, agentKind, questions [{question,
+    // header, multiSelect, options [{label, description}]}], tool, detail,
+    // always, text (the end of the agent's message or terminal screen), yesNo
+    // (a yes answers it)}; empty when nothing asks.
     Q_PROPERTY(QVariantMap current READ current NOTIFY currentChanged)
     // How many wait behind it.
     Q_PROPERTY(int waiting READ waiting NOTIFY waitingChanged)
@@ -82,10 +76,18 @@ public:
     // Answers a turn's last question: the text, as one line, is typed into
     // the agent's pane (typeRequested).
     Q_INVOKABLE void replyWith(int id, const QString &text);
+    // Answers a universal herdr-detected blocked prompt: the text (or empty
+    // for bare Enter) is sent to the agent's terminal (terminalAnswerRequested).
+    Q_INVOKABLE void answerTerminal(int id, const QString &text);
     // Whether turns ending with a question come on stage (ask_replies = no
     // turns it off).
     void setReplies(bool on) { m_replies = on; }
     static bool readReplies(const QString &configFile);
+    // Delay (ms) before a `blocked` agent without an active hook triggers the
+    // universal terminal fallback, giving structured hooks time to arrive first.
+    void setBlockedDelay(int milliseconds) { m_blockedDelay = milliseconds; }
+    // Cleans a visible terminal snapshot to its bottom meaningful lines.
+    static QString terminalExcerpt(const QString &screen, int maxLines = 8);
 
     // What a permission is about, in a line or a few (a command, a file).
     static QString detail(const QString &tool, const QJsonObject &input);
@@ -97,6 +99,8 @@ public:
 public slots:
     // Every listing of the agents, as herdr reported it.
     void agentsListed(const QList<Agent> &agents);
+    // Visible terminal text read for a blocked agent (response to paneReadRequested).
+    void setPaneText(const QString &pane, const QString &text);
     // The user may look at another agent now (the panel opened, another
     // agent picked): what that agent asks goes to its terminal.
     void recheck();
@@ -111,6 +115,10 @@ signals:
     void listingWanted();
     // Type this answer into the agent's pane, if it still is that session.
     void typeRequested(const QString &pane, const QString &session, const QString &text);
+    // Read the visible screen of a blocked agent for the universal stage fallback.
+    void paneReadRequested(const QString &pane);
+    // Send this answer (+ Enter) to a blocked agent's terminal.
+    void terminalAnswerRequested(const QString &pane, const QString &text);
 
 private:
     struct Request {
@@ -132,14 +140,20 @@ private:
     QList<Unsure> m_unsure;
     void reply(int id, const QJsonObject &output);
     void remove(int id);
+    void scheduleBlockedFallback(const QString &pane);
+    void cancelBlockedFallback(const QString &pane);
+    bool hasRequestFor(const QString &pane) const;
     int indexOf(int id) const;
     void changed(const QVariantMap &firstBefore, int countBefore, const QSet<QString> &askingBefore);
 
     QLocalServer *m_server = nullptr;
     QList<Request> m_requests;
     QHash<QString, Agent> m_agents;
+    QHash<QString, QTimer *> m_pendingBlocked;
+    QSet<QString> m_dismissedBlocked;
     std::function<bool(const QString &)> m_watching;
     int m_hold = 180;
+    int m_blockedDelay = 400;
     QString m_look = QStringLiteral("fence");
     bool m_replies = true;
     int m_nextId = 1;
