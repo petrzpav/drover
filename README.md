@@ -25,7 +25,7 @@ A tiny live herd of your [herdr](https://herdr.dev) agents on every
 ## Install
 
 ```sh
-sudo pacman -U https://github.com/petrzpav/drover/releases/download/v0.9.2/drover-0.9.2-1-x86_64.pkg.tar.zst
+sudo pacman -U https://github.com/petrzpav/drover/releases/download/v0.9.3/drover-0.9.3-1-x86_64.pkg.tar.zst
 drover hooks install    # optional: structured stage hooks for Claude and agy
 ```
 
