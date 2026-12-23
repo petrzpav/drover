@@ -118,6 +118,10 @@ int runHooks(int argc, char *argv[]) {
     return rc;
 }
 
+void printUsage(FILE *out) {
+    fprintf(out, "usage: drover [open|toggle|fullscreen|pick|quit|hooks]\n");
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
@@ -127,6 +131,20 @@ int main(int argc, char *argv[]) {
         return runHook(argc, argv);
     if (argc >= 2 && qstrcmp(argv[1], "hooks") == 0)
         return runHooks(argc, argv);
+
+    // Checked before QGuiApplication, which aborts where there is no display
+    // (ssh, an agent's shell): asking for help must work there too.
+    const bool bare = argc < 2;
+    const QString command = bare ? QStringLiteral("toggle") : QString::fromLocal8Bit(argv[1]);
+    if (command == "help" || command == "--help" || command == "-h") {
+        printUsage(stdout);
+        return 0;
+    }
+    if (command != "toggle" && command != "quit" && command != "open" && command != "pick"
+        && command != "fullscreen") {
+        printUsage(stderr);
+        return 1;
+    }
 
     // herdr talks to the session of the pane it runs in. Started from inside a
     // herdr pane, drover must still see, and attach to, the whole session.
@@ -147,13 +165,6 @@ int main(int argc, char *argv[]) {
     // panel, and `drover quit` stops it. A bare `drover` (autostart) starts
     // with the panel closed; `open` or `toggle` start with it open, and
     // `fullscreen` with it over the whole screen.
-    const bool bare = argc < 2;
-    const QString command = bare ? QStringLiteral("toggle") : QString::fromLocal8Bit(argv[1]);
-    if (command != "toggle" && command != "quit" && command != "open" && command != "pick"
-        && command != "fullscreen") {
-        fprintf(stderr, "usage: drover [open|toggle|fullscreen|pick|quit|hooks]\n");
-        return 1;
-    }
     const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
     const QString serverName = QStringLiteral("drover-%1").arg(getuid());
 
